@@ -1,0 +1,104 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": {"title": "Flux Fill Model"},
+    "inputs": {"unet_name": "flux1-fill-dev.safetensors", "weight_dtype": "default"}
+  },
+  "2": {
+    "class_type": "DualCLIPLoader",
+    "_meta": {"title": "Text Encoders"},
+    "inputs": {"clip_name1": "t5xxl_fp16.safetensors", "clip_name2": "clip_l.safetensors", "type": "flux", "device": "default"}
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "_meta": {"title": "VAE"},
+    "inputs": {"vae_name": "ae.safetensors"}
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "_meta": {"title": "Input Image"},
+    "inputs": {"image": "input.png"}
+  },
+  "5": {
+    "class_type": "LoadImageMask",
+    "_meta": {"title": "Input Mask"},
+    "inputs": {"image": "mask.png", "channel": "red"}
+  },
+  "6": {
+    "class_type": "InpaintCropImproved",
+    "_meta": {"title": "Crop"},
+    "inputs": {
+      "image": ["4", 0],
+      "mask": ["5", 0],
+      "downscale_algorithm": "bilinear",
+      "upscale_algorithm": "bicubic",
+      "preresize": false,
+      "preresize_mode": "ensure minimum resolution",
+      "preresize_min_width": 1024,
+      "preresize_min_height": 1024,
+      "preresize_max_width": 16384,
+      "preresize_max_height": 16384,
+      "mask_fill_holes": true,
+      "mask_expand_pixels": 6,
+      "mask_invert": false,
+      "mask_blend_pixels": 32,
+      "mask_hipass_filter": 0.1,
+      "extend_for_outpainting": false,
+      "extend_up_factor": 1.0,
+      "extend_down_factor": 1.0,
+      "extend_left_factor": 1.0,
+      "extend_right_factor": 1.0,
+      "context_from_mask_extend_factor": 1.5,
+      "output_resize_to_target_size": true,
+      "output_target_width": 1024,
+      "output_target_height": 1024,
+      "output_padding": "32",
+      "device_mode": "gpu (much faster)"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "_meta": {"title": "Positive Prompt"},
+    "inputs": {"text": "", "clip": ["2", 0]}
+  },
+  "8": {
+    "class_type": "FluxGuidance",
+    "_meta": {"title": "Flux Guidance"},
+    "inputs": {"conditioning": ["7", 0], "guidance": 30.0}
+  },
+  "9": {
+    "class_type": "ConditioningZeroOut",
+    "_meta": {"title": "Negative Zero"},
+    "inputs": {"conditioning": ["7", 0]}
+  },
+  "10": {
+    "class_type": "InpaintModelConditioning",
+    "_meta": {"title": "Inpaint Conditioning"},
+    "inputs": {"positive": ["8", 0], "negative": ["9", 0], "vae": ["3", 0], "pixels": ["6", 1], "mask": ["6", 2], "noise_mask": true}
+  },
+  "11": {
+    "class_type": "DifferentialDiffusion",
+    "_meta": {"title": "Differential Diffusion"},
+    "inputs": {"model": ["1", 0]}
+  },
+  "12": {
+    "class_type": "KSampler",
+    "_meta": {"title": "Sampler"},
+    "inputs": {"model": ["11", 0], "positive": ["10", 0], "negative": ["10", 1], "latent_image": ["10", 2], "seed": 0, "steps": 20, "cfg": 1.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}
+  },
+  "13": {
+    "class_type": "VAEDecode",
+    "_meta": {"title": "Decode"},
+    "inputs": {"samples": ["12", 0], "vae": ["3", 0]}
+  },
+  "14": {
+    "class_type": "InpaintStitchImproved",
+    "_meta": {"title": "Stitch"},
+    "inputs": {"stitcher": ["6", 0], "inpainted_image": ["13", 0]}
+  },
+  "15": {
+    "class_type": "SaveImage",
+    "_meta": {"title": "Result"},
+    "inputs": {"images": ["14", 0], "filename_prefix": "inpaint-run/result"}
+  }
+}
