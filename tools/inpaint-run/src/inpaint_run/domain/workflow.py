@@ -106,7 +106,9 @@ def required_models(graph: Graph) -> list[ModelRequirement]:
         for field in MODEL_FIELDS.get(node["class_type"], ()):
             if field not in node["inputs"]:
                 raise WorkflowError(f"node {node_id} ({node['class_type']}) lacks input {field!r}")
-            found.append(ModelRequirement(node_id, node["class_type"], field, node["inputs"][field]))
+            found.append(
+                ModelRequirement(node_id, node["class_type"], field, node["inputs"][field])
+            )
     return found
 
 

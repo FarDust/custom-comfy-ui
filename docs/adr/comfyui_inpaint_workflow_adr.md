@@ -17,7 +17,7 @@ Gabriel asked whether the ComfyUI inpainting flow was ready; it was not started,
 2. Pattern: **Inpaint Crop and Stitch (Improved)** around the sampler: crop with context factor 1.5 and 1024x1024 target, mask expand 6 px and blend 32 px, GPU mode, then stitch back into the original.
 3. Only one custom node pack is required; everything else is ComfyUI core.
 4. Tooling: `tools/inpaint-run` is a `uv` package (Python >=3.12, Typer, Rich, pydantic-settings, httpx) with domain / application / adapters / cli layers. The workflow is API format and nodes are found by `_meta.title`, so the file can be re-exported without breaking injection. The CLI reads `INPAINT_COMFYUI_URL` (required, no default host).
-5. Failure policy: a preflight reads `/object_info` and fails before uploading when a node class or model file is absent; success is declared only when `/history/<id>` carries outputs of the `Result` node and the downloaded file is non-empty; execution errors, timeouts, malformed responses and rejected graphs are nonzero exits.
+5. Failure policy: a preflight reads `/object_info` (both the legacy `[[options], {...}]` and the V3 `["COMBO", {"options": [...]}]` combo shapes) and fails before uploading when a node class or model file is absent; `/prompt` and `/history` bodies are parsed into pydantic models (`domain/history.py`) with required image `filename`, `subfolder` and `type`, so a malformed response is a `ServerError`, never a default; uploads get a per-run unique name because ComfyUI's input folder is shared and `overwrite` is on; the seed and prompt id are printed on stderr so a result can be reproduced; success is declared only when `/history/<id>` carries outputs of the `Result` node and the downloaded file is non-empty; execution errors, timeouts, malformed responses and rejected graphs are nonzero exits.
 
 ### Dependency bar (stars read from GitHub on 2026-11-28)
 
@@ -28,7 +28,10 @@ Gabriel asked whether the ComfyUI inpainting flow was ready; it was not started,
 | FLUX.1-Fill-dev weights | Black Forest Labs (first party) | 1,400 likes on Hugging Face | FLUX.1 [dev] Non-Commercial License (gated) | inpainting model |
 | flux_text_encoders (clip_l, t5xxl) | comfyanonymous | 1,523 likes | Apache-2.0 | text encoders |
 | httpx | Encode | above 14,000 | BSD-3-Clause | HTTP client |
-| Typer, Rich, pydantic, pydantic-settings | Tiangolo, Textualize, Pydantic | each above 1,000 | MIT | CLI, output, settings |
+| Typer, Rich, pydantic, pydantic-settings | Tiangolo, Textualize, Pydantic | each above 1,000 | MIT | CLI, output, settings, response schemas |
+| pytest, ruff (dev only) | pytest-dev, Astral | 14,787 / 51,474 | MIT | tests, lint and format |
+
+HTTP tests use httpx's own `httpx.MockTransport` (first party). `respx` was considered and dropped in review: 847 stars, below the bar, and not first party.
 
 Licence consequence: FLUX.1 Fill dev is non-commercial; fine for personal use, a blocker for commercial output (see Alternatives).
 
@@ -63,8 +66,9 @@ Total about 34.2 GB of model files. On the Swarm service these go through the rc
 
 ## Verification
 
-- Done: 23 pytest tests (`uv run --project tools/inpaint-run pytest`) cover graph injection (inputs, overrides, immutability, blank prompt, missing or duplicate titles, UI-format rejection, link integrity of the shipped workflow), preflight (missing node class, missing model, malformed `/object_info`), the run use case (success, execution error, timeout, completed without outputs, no images, nothing uploaded when a model is missing) and the HTTP adapter and CLI failure paths. `ruff check` is clean.
+- Done: 44 pytest tests (`uv run --project tools/inpaint-run pytest`), split by layer (`test_workflow`, `test_preflight`, `test_run`, `test_http`, `test_cli`), cover graph injection (inputs, overrides, immutability, blank prompt, missing or duplicate titles, UI-format rejection, link integrity of the shipped workflow), preflight (missing node class, missing model, malformed `/object_info`, V3 combo shape), the run use case (success, reported seed, unique upload names, nothing uploaded when a node or model is missing, execution error, timeout, completed without outputs, no images, empty download), the HTTP adapter (HTTP 500, connection failure, non-JSON, non-object, rejected graph, missing `prompt_id`, five malformed `/history` shapes, upload without `name`) and the CLI end to end through the real adapter on a mock transport (success writes the downloaded file, malformed history and empty download exit 1 without writing). `ruff check` and `ruff format --check` are clean.
+- Review 2026-11-28 (independent self-review, CodeRabbit gave no line review): every node class and input name was checked against ComfyUI master (`nodes.py`, `comfy_extras/nodes_flux.py`, `nodes_differential_diffusion.py`) and lquesada `inpaint_cropandstitch.py` main; stars and licences above re-read from GitHub and the Hugging Face API. Pre-existing CI defect found: `build-images` fails on every pull request (tag built from `refs/pull/<n>/merge`) and pushes `:latest` from PR builds; tracked in issue #4, outside this change.
 - Not done: no ComfyUI URL for the Swarm instance is documented in the vault without credentials, so `/object_info` was not read and no real image was generated. Gate remaining: set `INPAINT_COMFYUI_URL`, run `inpaint-run check`, install anything it lists, then `inpaint-run run image.png mask.png -p "..."` and inspect the result for seams and untouched pixels.
-- Open risks to confirm in that run: exact VRAM peak at 1024x1024 with bf16 weights, and that `InpaintModelConditioning` with `noise_mask` true is accepted by the installed ComfyUI version.
+- Open risks to confirm in that run: exact VRAM peak at 1024x1024 with bf16 weights, and that the installed ComfyUI version matches master (`InpaintModelConditioning.noise_mask` exists there as of 2026-11-28).
 
 Evidence: vault notes `ComfyUI inpainting what is recent 2025-2026 and what fits 32 GB 2026-11-22`, `... model families ...`, `... node choices ...`, `... piecewise editing patterns ...`, `... failure modes ...`, `ComfyUI-Inpaint-CropAndStitch`.

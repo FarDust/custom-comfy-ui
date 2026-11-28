@@ -9,8 +9,14 @@ from inpaint_run.domain.workflow import Graph, required_classes, required_models
 
 
 def _choices(info: dict[str, Any], class_type: str, field: str) -> list[str]:
+    """Read a combo's options in either /object_info shape.
+
+    Legacy nodes publish [[options...], {config}]; V3-schema nodes publish
+    ["COMBO", {"options": [...]}].
+    """
     try:
-        options = info[class_type]["input"]["required"][field][0]
+        spec = info[class_type]["input"]["required"][field]
+        options = spec[1]["options"] if spec[0] == "COMBO" else spec[0]
     except (KeyError, IndexError, TypeError) as exc:
         raise ServerError(
             f"/object_info has no choice list for {class_type}.{field}; unexpected response shape"
