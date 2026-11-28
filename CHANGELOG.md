@@ -1,0 +1,17 @@
+# Changelog
+
+## Unreleased
+
+### Features
+
+- `workflows/inpaint-crop-stitch.json`: FLUX.1 Fill dev inpainting with Inpaint Crop and Stitch (API format).
+- `tools/inpaint-run` 0.1.0: Typer CLI that injects image, mask and prompt, waits on the history outputs and downloads the result; `check` verifies node classes and model files.
+- `docs/adr/comfyui_inpaint_workflow_adr.md` and `docs/README.md`.
+
+### Fixes (review of #3)
+
+- `inpaint-run`: `/prompt` and `/history` responses are parsed into typed models; malformed bodies are explicit `ServerError`s instead of tracebacks or default values.
+- `inpaint-run`: per-run unique upload names, so concurrent runs cannot overwrite each other's inputs.
+- `inpaint-run`: the seed and prompt id are printed on stderr; the HTTP client is closed.
+- `inpaint-run`: preflight accepts the V3 `COMBO` option shape of `/object_info`.
+- `inpaint-run`: tests use `httpx.MockTransport` instead of `respx` (below the library bar) and are split by layer.
