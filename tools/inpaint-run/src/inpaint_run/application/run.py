@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 
 from inpaint_run.domain import preflight, workflow
 from inpaint_run.domain.errors import ExecutionError, ServerError
+from inpaint_run.domain.history import HistoryEntry, HistoryStatus
 from inpaint_run.domain.ports import ComfyPort
 
 
@@ -24,12 +26,20 @@ class RunRequest:
     overrides: dict[str, dict[str, Any]] | None = None
 
 
-def _error_text(status: dict[str, Any]) -> str:
-    for kind, payload in status.get("messages", []):
+@dataclass(frozen=True)
+class RunResult:
+    output: Path
+    seed: int
+    prompt_id: str
+
+
+def _error_text(status: HistoryStatus) -> str:
+    for kind, payload in status.messages:
         if kind == "execution_error":
+            # Diagnostic only: report whichever fields the server supplied.
             return (
-                f"{payload.get('node_type')} (node {payload.get('node_id')}): "
-                f"{payload.get('exception_message')}"
+                f"{payload.get('node_type', '?')} (node {payload.get('node_id', '?')}): "
+                f"{payload.get('exception_message', '?')}"
             )
     return "no execution_error message in history"
 
@@ -42,24 +52,27 @@ def wait_for_outputs(
     poll_s: float,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, Any]:
+) -> HistoryEntry:
     """Return the history entry once it carries outputs; fail on error or timeout."""
     deadline = clock() + timeout_s
     while True:
         entry = client.history(prompt_id)
         if entry is not None:
-            status = entry.get("status", {})
-            if status.get("status_str") == "error":
-                raise ExecutionError(f"prompt {prompt_id} failed: {_error_text(status)}")
-            if entry.get("outputs"):
+            if entry.status.status_str == "error":
+                raise ExecutionError(f"prompt {prompt_id} failed: {_error_text(entry.status)}")
+            if entry.outputs:
                 return entry
-            if status.get("completed") is True:
+            if entry.status.completed:
                 raise ExecutionError(f"prompt {prompt_id} completed without outputs")
         if clock() >= deadline:
             raise ExecutionError(
                 f"prompt {prompt_id} produced no history outputs within {timeout_s:.0f}s"
             )
         sleep(poll_s)
+
+
+def _new_token() -> str:
+    return uuid.uuid4().hex[:12]
 
 
 def run(
@@ -70,10 +83,13 @@ def run(
     timeout_s: float,
     poll_s: float,
     sleep: Callable[[float], None] = time.sleep,
-) -> Path:
+    token: Callable[[], str] = _new_token,
+) -> RunResult:
     preflight.check(graph, client.object_info())
-    image_name = client.upload_image(str(req.image), name=req.image.name)
-    mask_name = client.upload_image(str(req.mask), name=f"mask-{req.mask.name}")
+    # Per-run names: ComfyUI's input folder is shared and uploads overwrite.
+    run_token = token()
+    image_name = client.upload_image(str(req.image), name=f"inpaint-{run_token}-{req.image.name}")
+    mask_name = client.upload_image(str(req.mask), name=f"inpaint-{run_token}-mask-{req.mask.name}")
     seed = req.seed if req.seed is not None else random.SystemRandom().randrange(2**32)
     prepared = workflow.inject(
         graph,
@@ -85,16 +101,14 @@ def run(
     )
     prompt_id = client.submit(prepared)
     entry = wait_for_outputs(client, prompt_id, timeout_s=timeout_s, poll_s=poll_s, sleep=sleep)
-    images = entry["outputs"].get(workflow.save_node_id(prepared), {}).get("images")
-    if not images:
+    save_id = workflow.save_node_id(prepared)
+    node = entry.outputs.get(save_id)
+    if node is None or not node.images:
         raise ExecutionError(f"prompt {prompt_id} history has no images from the Result node")
-    first = images[0]
-    try:
-        data = client.download(first["filename"], first.get("subfolder", ""), first.get("type", "output"))
-    except KeyError as exc:
-        raise ServerError(f"history image entry lacks {exc}") from exc
+    first = node.images[0]
+    data = client.download(first.filename, first.subfolder, first.type)
     if not data:
-        raise ServerError("downloaded result is empty")
+        raise ServerError(f"downloaded result {first.filename!r} is empty")
     req.output.parent.mkdir(parents=True, exist_ok=True)
     req.output.write_bytes(data)
-    return req.output
+    return RunResult(output=req.output, seed=seed, prompt_id=prompt_id)

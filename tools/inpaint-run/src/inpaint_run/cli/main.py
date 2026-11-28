@@ -40,8 +40,8 @@ def run_cmd(
     """Inpaint IMAGE where MASK is white, writing the stitched result to OUTPUT."""
     try:
         settings, client, graph = _build()
-        with err.status("waiting for ComfyUI history outputs"):
-            path = run(
+        with client, err.status("waiting for ComfyUI history outputs"):
+            result = run(
                 client,
                 graph,
                 RunRequest(image=image, mask=mask, prompt=prompt, output=output, seed=seed),
@@ -51,7 +51,8 @@ def run_cmd(
     except InpaintError as exc:
         err.print(f"[red]failed[/red]: {exc}")
         raise typer.Exit(1) from exc
-    typer.echo(str(path))
+    err.print(f"seed {result.seed}, prompt {result.prompt_id}")
+    typer.echo(str(result.output))
 
 
 @app.command("check")
@@ -59,7 +60,8 @@ def check_cmd() -> None:
     """Read-only: verify the server has every node class and model the workflow needs."""
     try:
         _, client, graph = _build()
-        preflight.check(graph, client.object_info())
+        with client:
+            preflight.check(graph, client.object_info())
     except InpaintError as exc:
         err.print(f"[red]failed[/red]: {exc}")
         raise typer.Exit(1) from exc
