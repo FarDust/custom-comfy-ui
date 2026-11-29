@@ -4,7 +4,7 @@ Status: accepted, 2026-11-28. End-to-end run on the live instance is the one ope
 
 ## Context
 
-Gabriel asked whether the ComfyUI inpainting flow was ready; it was not started, only research existed (vault corpus of 18,120 dated sources, 2026-11-22). The target is an RTX 5090 (32 GB) behind the `vision-generation_comfy-gpu` Swarm service. SD1.5 is obsolete for him and he mostly runs Pony (SDXL lineage) because it fits. Corpus evidence used (all `source-reported`, years of sources stated in the vault notes):
+This repository needed a mask-based inpainting workflow for ComfyUI, with research on current practice (a corpus of dated community sources read on 2026-11-22). The target is a 32 GB GPU. SD1.5 is obsolete for this purpose, and SDXL-lineage checkpoints remain a lighter option. Corpus evidence used (all `source-reported`, years of sources stated per item):
 
 - Crop-and-stitch grew from 9 graphs up to 2024 to 426 in 2025-26 and replaced `VAEEncodeForInpaint` (33 % to 12 % of inpainting graphs; 6 % in the firm 2025-26 fraction). It keeps unmasked pixels identical to the original and avoids the whole-image VAE round trip (15 to 18 % of threads) and visible seams (17 %).
 - Model families in 2025-26 inpainting graphs: Flux Fill 13 % (15 % firm), Qwen-Image / Qwen-Image-Edit 15 %, Flux Kontext 4 %, Z-Image 3 %, SD1.5 9 %. Pony, Illustrious and NoobAI samples are too small (42, 52, 14 graphs) to conclude.
@@ -45,12 +45,12 @@ Licence consequence: FLUX.1 Fill dev is non-commercial; fine for personal use, a
 | `ae.safetensors` | `models/vae/` | huggingface.co/black-forest-labs/FLUX.1-Fill-dev (same file as in FLUX.1-dev) | 335,304,388 B (0.34 GB) |
 | custom node pack `ComfyUI-Inpaint-CropAndStitch` | `custom_nodes/` | github.com/lquesada/ComfyUI-Inpaint-CropAndStitch (no Python dependencies; registry id `comfyui-inpaint-cropandstitch`) | small |
 
-Total about 34.2 GB of model files. On the Swarm service these go through the rclone-backed models and custom-nodes volumes; that change belongs to the service owner and was not made here.
+Total about 34.2 GB of model files. A deployment mounts these folders as volumes; provisioning them is part of deploying the image, not of this change.
 
 ## Alternatives
 
 - **Qwen-Image-Edit 2511** (Apache-2.0): 15 % of recent graphs and the right choice if commercial use appears; sources recommend 24 GB (NF4 under 20 GB), and mask-guided edits use less standard graphs. Kept as the next workflow variant.
-- **Pony / Illustrious / NoobAI inpaint (SDXL lineage)**: Gabriel's usual family and light on VRAM, but the public inpainting sample is too small to pick settings from; planned variant using the same Crop/Stitch pattern with `SetLatentNoiseMask` and denoise 0.5 to 0.8.
+- **Pony / Illustrious / NoobAI inpaint (SDXL lineage)**: a lighter family on VRAM, but the public inpainting sample is too small to pick settings from; planned variant using the same Crop/Stitch pattern with `SetLatentNoiseMask` and denoise 0.5 to 0.8.
 - **Flux Kontext / Flux.2 Klein / Z-Image**: instruction or turbo editing, less mask-faithful than a fill model, smaller samples (4 %, n/a, 3 %).
 - **BrushNet / PowerPaint**: 1 % of recent graphs, `diffusers` import failures are the top install complaint.
 - **LaMa**: non-generative filler for watermark or object removal, cannot invent content from a prompt.
@@ -59,7 +59,7 @@ Total about 34.2 GB of model files. On the Swarm service these go through the rc
 
 ## Consequences
 
-- One 24 GB model plus encoders is a large first download and a cold-load cost on a cached rclone volume.
+- One 24 GB model plus encoders is a large first download and a cold-load cost on a network-backed volume.
 - GPL-3.0 node pack and a non-commercial model constrain redistribution of outputs for commerce.
 - The workflow depends on node titles; renaming a titled node fails fast at load, not at runtime.
 - The default workflow path resolves from the repository checkout; installed elsewhere, set `INPAINT_WORKFLOW_PATH`.
@@ -68,7 +68,7 @@ Total about 34.2 GB of model files. On the Swarm service these go through the rc
 
 - Done: 44 pytest tests (`uv run --project tools/inpaint-run pytest`), split by layer (`test_workflow`, `test_preflight`, `test_run`, `test_http`, `test_cli`), cover graph injection (inputs, overrides, immutability, blank prompt, missing or duplicate titles, UI-format rejection, link integrity of the shipped workflow), preflight (missing node class, missing model, malformed `/object_info`, V3 combo shape), the run use case (success, reported seed, unique upload names, nothing uploaded when a node or model is missing, execution error, timeout, completed without outputs, no images, empty download), the HTTP adapter (HTTP 500, connection failure, non-JSON, non-object, rejected graph, missing `prompt_id`, five malformed `/history` shapes, upload without `name`) and the CLI end to end through the real adapter on a mock transport (success writes the downloaded file, malformed history and empty download exit 1 without writing). `ruff check` and `ruff format --check` are clean.
 - Review 2026-11-28 (independent self-review, CodeRabbit gave no line review): every node class and input name was checked against ComfyUI master (`nodes.py`, `comfy_extras/nodes_flux.py`, `nodes_differential_diffusion.py`) and lquesada `inpaint_cropandstitch.py` main; stars and licences above re-read from GitHub and the Hugging Face API. Pre-existing CI defect found: `build-images` fails on every pull request (tag built from `refs/pull/<n>/merge`) and pushes `:latest` from PR builds; tracked in issue #4, outside this change.
-- Not done: no ComfyUI URL for the Swarm instance is documented in the vault without credentials, so `/object_info` was not read and no real image was generated. Gate remaining: set `INPAINT_COMFYUI_URL`, run `inpaint-run check`, install anything it lists, then `inpaint-run run image.png mask.png -p "..."` and inspect the result for seams and untouched pixels.
+- Not done: no running ComfyUI instance was available to the author, so `/object_info` was not read and no real image was generated. Gate remaining: set `INPAINT_COMFYUI_URL`, run `inpaint-run check`, install anything it lists, then `inpaint-run run image.png mask.png -p "..."` and inspect the result for seams and untouched pixels.
 - Open risks to confirm in that run: exact VRAM peak at 1024x1024 with bf16 weights, and that the installed ComfyUI version matches master (`InpaintModelConditioning.noise_mask` exists there as of 2026-11-28).
 
-Evidence: vault notes `ComfyUI inpainting what is recent 2025-2026 and what fits 32 GB 2026-11-22`, `... model families ...`, `... node choices ...`, `... piecewise editing patterns ...`, `... failure modes ...`, `ComfyUI-Inpaint-CropAndStitch`.
+Evidence: the research corpus described in the Context section; node and model names were checked against the ComfyUI and node-pack sources named in the dependency table.
