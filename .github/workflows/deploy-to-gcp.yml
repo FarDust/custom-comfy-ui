@@ -1,10 +1,35 @@
 name: Deploy to GCP Artifact Registry
+# PRs run build-only validation with contents:read only (no id-token:write); branch pushes retain authenticated publish.
+# As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 
 on:
   push:
     branches: [ develop, staging, release/* ]
+    paths:
+      - 'images/**'
+      - 'config/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'workflows/**'
+      - '.dockerignore'
+      - '.github/workflows/deploy-to-gcp.yml'
+      - '.github/workflows/reusable-build.yml'
+      - '.github/workflows/semantic-release.yml'
   pull_request:
     branches: [ main, master, develop, staging ]
+    paths:
+      - 'images/**'
+      - 'config/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'workflows/**'
+      - '.dockerignore'
+      - 'docs/agent-signing-public.asc'
+      - '.github/workflows/deploy-to-gcp.yml'
+      - '.github/workflows/reusable-build.yml'
+      - '.github/workflows/semantic-release.yml'
 
 env:
   REGISTRY: us-central1-docker.pkg.dev
@@ -12,52 +37,159 @@ env:
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: deploy-to-gcp-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  contract-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        version: "0.12.5"
+        python-version: "3.12"
+        enable-cache: true
+
+    - name: Run image and workflow contract tests
+      run: uv run --python 3.12 --with pytest --with pyyaml --with httpx --with pydantic --with pydantic-settings --with typer --with rich pytest -q tests
+
+    - name: Run inpaint-run tests
+      working-directory: tools/inpaint-run
+      run: |
+        uv sync --locked --dev
+        uv run --locked pytest -q tests
+
   discover-dockerfiles:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       dockerfiles: ${{ steps.get-dockerfiles.outputs.files }}
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         fetch-depth: 0
 
     - name: Get Dockerfiles
       id: get-dockerfiles
+      shell: bash
       run: |
-        # Find all Dockerfiles in the images directory
-        dockerfiles=$(find images -name "Dockerfile" -type f | jq -R -s -c 'split("\n")[:-1]')
-        echo "files=$dockerfiles" >> $GITHUB_OUTPUT
+        set -euo pipefail
+        dockerfiles=$(find images -name "Dockerfile" -type f | sort | jq -R -s -c 'split("\n")[:-1]')
+        echo "files=$dockerfiles" >> "$GITHUB_OUTPUT"
+
+  build-pr-images:
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: [contract-tests, discover-dockerfiles]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        dockerfile: ${{ fromJSON(needs.discover-dockerfiles.outputs.dockerfiles) }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Reclaim runner disk space for local image load and smoke test
+      shell: bash
+      run: |
+        set -euo pipefail
+        df -h /
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+        df -h /
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+    - name: Determine image name
+      id: image-name
+      shell: bash
+      env:
+        DOCKERFILE_PATH: ${{ matrix.dockerfile }}
+      run: |
+        set -euo pipefail
+        dir_name=$(dirname "$DOCKERFILE_PATH" | sed 's|^images/||')
+        if [ "$dir_name" = "images" ]; then
+          dir_name="comfyui"
+        fi
+        {
+          echo "name=$dir_name"
+          echo "local_tag=local-validate-${dir_name}:candidate"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Build candidate Docker image without pushing
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+      with:
+        context: .
+        file: ${{ matrix.dockerfile }}
+        push: false
+        load: true
+        tags: ${{ steps.image-name.outputs.local_tag }}
+        cache-from: type=gha,scope=${{ steps.image-name.outputs.name }}
+        cache-to: type=gha,scope=${{ steps.image-name.outputs.name }},mode=max
+        platforms: linux/amd64
+
+    - name: Set up uv for candidate smoke verification
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        version: "0.12.5"
+        python-version: "3.12"
+
+    - name: Verify candidate image runtime and CPU HTTP startup
+      shell: bash
+      env:
+        LOCAL_TAG: ${{ steps.image-name.outputs.local_tag }}
+      run: |
+        set -euo pipefail
+        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG"
 
   determine-version:
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: [contract-tests]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
     - name: Determine version and tag
       id: version
+      shell: bash
+      env:
+        REF_NAME: ${{ github.ref }}
       run: |
-        # Get branch name
-        branch_name=${GITHUB_REF#refs/heads/}
-        
-        # Generate Docker-specific versioning with timestamp
-        timestamp=$(date +%Y%m%d-%H%M%S)
-        short_sha=${GITHUB_SHA::8}
-        
-        # All branches in this workflow get branch-specific versioning
-        version="0.0.0-${branch_name}.${timestamp}"
-        tag="${branch_name}-${timestamp}"
-        
-        echo "version=$version" >> $GITHUB_OUTPUT
-        echo "tag=$tag" >> $GITHUB_OUTPUT
+        set -euo pipefail
+        branch_name=${REF_NAME#refs/heads/}
+        timestamp=$(date -u +%Y%m%d-%H%M%S)
+        {
+          echo "version=0.0.0-${branch_name}.${timestamp}"
+          echo "tag=${branch_name}-${timestamp}"
+        } >> "$GITHUB_OUTPUT"
 
-  build-images:
-    needs: [discover-dockerfiles, determine-version]
+  publish-branch-images:
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: [contract-tests, discover-dockerfiles, determine-version]
+    permissions:
+      contents: read
+      id-token: write
     strategy:
+      fail-fast: true
       matrix:
         dockerfile: ${{ fromJSON(needs.discover-dockerfiles.outputs.dockerfiles) }}
     uses: ./.github/workflows/reusable-build.yml
@@ -65,8 +197,7 @@ jobs:
       dockerfile: ${{ matrix.dockerfile }}
       version: ${{ needs.determine-version.outputs.version }}
       tag: ${{ needs.determine-version.outputs.tag }}
+      checkout_ref: ${{ github.sha }}
     secrets:
       WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
       GCP_SA_EMAIL: ${{ secrets.GCP_SA_EMAIL }}
-
- 

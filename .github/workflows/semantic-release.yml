@@ -1,187 +1,259 @@
 ---
-name: Semantic Release
+name: Signed Tag Release
+# Publish versioned images and GitHub Releases only from agent-signed annotated SemVer tags on main.
+# Floating alias and GitHub Latest promotion is serialized and re-checked live at promotion time.
+# As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 
 on:
   push:
-    branches: [main, master]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  semantic-release:
+  validate-release-tag:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
-      id-token: write
-
+      contents: read
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      version: ${{ steps.verify.outputs.version }}
+      commit_sha: ${{ steps.verify.outputs.commit_sha }}
+      tag_sha: ${{ steps.verify.outputs.tag_sha }}
+      signer_fpr: ${{ steps.verify.outputs.signer_fpr }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          persist-credentials: false
 
-      - name: Google Auth
-        id: auth
-        uses: google-github-actions/auth@v2
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
-          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-          service_account: ${{ secrets.GCP_SA_EMAIL }}
+          version: "0.12.5"
+          python-version: "3.12"
+          enable-cache: true
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '18'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Semantic Release
-        id: semantic
-        uses: cycjimmy/semantic-release-action@v4
+      - name: Verify agent-signed annotated SemVer tag on main
+        id: verify
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          semantic_version: 21
-          branches: |
-            [
-              'main',
-              'master'
-            ]
-          extra_plugins: |
-            @semantic-release/changelog
-            @semantic-release/github
-          dry_run: false
-
-      - name: Get release info
-        id: release-info
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
         run: |
-          if [ "${{ steps.semantic.outputs.new_release_published }}" = "true" ]; then
-            echo "version=${{ steps.semantic.outputs.new_release_version }}" >> $GITHUB_OUTPUT
-            echo "tag=${{ steps.semantic.outputs.new_release_tag }}" >> $GITHUB_OUTPUT
-            echo "published=true" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          uv run --script scripts/release_verify.py verify-tag \
+            --tag "$TAG" \
+            --event-sha "$EVENT_SHA" \
+            --repo "$REPO" \
+            --public-key docs/agent-signing-public.asc \
+            --github-output "$GITHUB_OUTPUT"
 
-            # Generate Docker image links for release notes
-            echo "docker_images=us-central1-docker.pkg.dev/landing-fardust/public-docker/default:${{ steps.semantic.outputs.new_release_version }}" >> $GITHUB_OUTPUT
-            echo "docker_latest=us-central1-docker.pkg.dev/landing-fardust/public-docker/default:latest" >> $GITHUB_OUTPUT
-          else
-            echo "published=false" >> $GITHUB_OUTPUT
-          fi
-
-  # Always build images on main branch
-  discover-dockerfiles:
-    needs: semantic-release
+  contract-tests:
+    needs: validate-release-tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout verified release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.validate-release-tag.outputs.commit_sha }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.12.5"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Run image and workflow contract tests
+        run: uv run --python 3.12 --with pytest --with pyyaml --with httpx --with pydantic --with pydantic-settings --with typer --with rich pytest -q tests
+
+      - name: Run inpaint-run tests
+        working-directory: tools/inpaint-run
+        run: |
+          uv sync --locked --dev
+          uv run --locked pytest -q tests
+
+  discover-dockerfiles:
+    needs: validate-release-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       dockerfiles: ${{ steps.get-dockerfiles.outputs.files }}
+      image_count: ${{ steps.get-dockerfiles.outputs.count }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout verified release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.validate-release-tag.outputs.commit_sha }}
 
       - name: Get Dockerfiles
         id: get-dockerfiles
+        shell: bash
         run: |
-          # Find all Dockerfiles in the images directory
-          dockerfiles=$(find images -name "Dockerfile" -type f | jq -R -s -c 'split("\n")[:-1]')
-          echo "files=$dockerfiles" >> $GITHUB_OUTPUT
-
-  determine-version:
-    needs: semantic-release
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '18'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Determine version and tag
-        id: version
-        run: |
-          if [ "${{ needs.semantic-release.outputs.published }}" = "true" ]; then
-            # Use semantic release version if a new release was published
-            version="${{ needs.semantic-release.outputs.version }}"
-            tag="${{ needs.semantic-release.outputs.tag }}"
-          else
-            # Use the last semantic version for non-release builds
-            # Docker caching will handle duplicate builds efficiently
-            last_tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
-            base_version=${last_tag#v}
-            version="${base_version}"
-            tag="main-$(date +%Y%m%d-%H%M%S)"
-          fi
-
-          echo "version=$version" >> $GITHUB_OUTPUT
-          echo "tag=$tag" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          dockerfiles=$(find images -name "Dockerfile" -type f | sort | jq -R -s -c 'split("\n")[:-1]')
+          count=$(printf '%s' "$dockerfiles" | jq 'length')
+          {
+            echo "files=$dockerfiles"
+            echo "count=$count"
+          } >> "$GITHUB_OUTPUT"
 
   build-images:
-    needs: [discover-dockerfiles, determine-version]
+    needs: [validate-release-tag, contract-tests, discover-dockerfiles]
+    permissions:
+      contents: read
+      id-token: write
     strategy:
+      fail-fast: true
       matrix:
         dockerfile: ${{ fromJSON(needs.discover-dockerfiles.outputs.dockerfiles) }}
     uses: ./.github/workflows/reusable-build.yml
     with:
       dockerfile: ${{ matrix.dockerfile }}
-      version: ${{ needs.determine-version.outputs.version }}
-      tag: ${{ needs.determine-version.outputs.tag }}
+      version: ${{ needs.validate-release-tag.outputs.version }}
+      tag: ${{ needs.validate-release-tag.outputs.tag }}
+      checkout_ref: ${{ needs.validate-release-tag.outputs.commit_sha }}
     secrets:
       WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
       GCP_SA_EMAIL: ${{ secrets.GCP_SA_EMAIL }}
 
-  update-release-with-docker:
-    needs: [semantic-release, build-images]
-    if: needs.semantic-release.outputs.published == 'true'
+  publish-github-release:
+    needs: [validate-release-tag, discover-dockerfiles, build-images]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-promote
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout verified release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.validate-release-tag.outputs.commit_sha }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.12.5"
+          python-version: "3.12"
+          enable-cache: true
 
       - name: Download build metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: build-metadata-*-${{ needs.semantic-release.outputs.version }}
+          pattern: build-metadata-*
           path: ./metadata
+          merge-multiple: true
 
-      - name: Update GitHub Release with Docker Images
+      - name: Re-verify remote tag identity and live latest eligibility
+        id: promo
+        shell: bash
+        env:
+          TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate-release-tag.outputs.commit_sha }}
+          TAG_SHA: ${{ needs.validate-release-tag.outputs.tag_sha }}
         run: |
-          # Get the release ID for the latest release
-          RELEASE_ID=$(gh api repos/${{ github.repository }}/releases/latest --jq '.id')
+          set -euo pipefail
+          uv run --script scripts/release_verify.py check-promotion \
+            --tag "$TAG" \
+            --commit-sha "$COMMIT_SHA" \
+            --tag-sha "$TAG_SHA" \
+            --github-output "$GITHUB_OUTPUT"
 
-          # Get current release body
-          CURRENT_BODY=$(gh api repos/${{ github.repository }}/releases/$RELEASE_ID --jq '.body')
+      - name: Render and verify release notes from build metadata
+        shell: bash
+        env:
+          TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          VERSION: ${{ needs.validate-release-tag.outputs.version }}
+          COMMIT_SHA: ${{ needs.validate-release-tag.outputs.commit_sha }}
+          TAG_SHA: ${{ needs.validate-release-tag.outputs.tag_sha }}
+          SIGNER_FPR: ${{ needs.validate-release-tag.outputs.signer_fpr }}
+          EXPECTED_IMAGE_COUNT: ${{ needs.discover-dockerfiles.outputs.image_count }}
+        run: |
+          set -euo pipefail
+          uv run --script scripts/release_verify.py render-release-notes \
+            --metadata-dir ./metadata \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --commit-sha "$COMMIT_SHA" \
+            --tag-sha "$TAG_SHA" \
+            --signer-fpr "$SIGNER_FPR" \
+            --expected-count "$EXPECTED_IMAGE_COUNT" \
+            --output release-notes.md
 
-          # Get image name from metadata
-          IMAGE_NAME=$(cat ./metadata/build-metadata-*.json | jq -r '.image_name' | head -1)
+      - name: Google Auth for serialized floating alias promotion
+        if: ${{ steps.promo.outputs.is_latest == 'true' }}
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
 
-          # Add Docker image information
-          DOCKER_INFO="
+      - name: Promote floating Artifact Registry aliases for verified latest release
+        if: ${{ steps.promo.outputs.is_latest == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-release-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid SemVer version '${VERSION}' for floating alias promotion."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          for f in ./metadata/build-metadata-*.json; do
+            registry="$(jq -er '.registry' "$f")"
+            repository="$(jq -er '.repository' "$f")"
+            image_name="$(jq -er '.image_name' "$f")"
+            digest="$(jq -er '.digest' "$f")"
+            base="${registry}/${repository}/${image_name}"
+            for alias_tag in latest "$major" "$minor"; do
+              gcloud artifacts docker tags add "${base}@${digest}" "${base}:${alias_tag}" --quiet
+            done
+          done
 
-          ## 🐳 Docker Image
-
-          \`\`\`bash
-          docker pull us-central1-docker.pkg.dev/landing-fardust/public-docker/$IMAGE_NAME:${{ needs.semantic-release.outputs.version }}
-          \`\`\`
-          "
-
-          # Update the release
-          gh api repos/${{ github.repository }}/releases/$RELEASE_ID \
-            --method PATCH \
-            --field body="$CURRENT_BODY$DOCKER_INFO" 
+      - name: Publish GitHub Release with verified image digests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          TAG_SHA: ${{ needs.validate-release-tag.outputs.tag_sha }}
+          IS_LATEST: ${{ steps.promo.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          remote_sha="$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')"
+          if [ "$remote_sha" != "$TAG_SHA" ]; then
+            echo "::error::Remote tag refs/tags/${TAG} changed to '${remote_sha}', expected '${TAG_SHA}'; aborting release creation."
+            exit 1
+          fi
+          if [ "$IS_LATEST" = "true" ]; then
+            gh release create "${TAG}" \
+              --verify-tag \
+              --latest \
+              --title "${TAG}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${TAG}" \
+              --verify-tag \
+              --latest=false \
+              --title "${TAG}" \
+              --notes-file release-notes.md
+          fi

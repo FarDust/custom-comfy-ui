@@ -1,5 +1,11 @@
 # Documentation index
 
+## Container Images and CI
+
+| Topic | Document | Implementation | Tests |
+| --- | --- | --- | --- |
+| Python 3.12 + PyTorch 2.10.0 CUDA 12.8 image upgrade and build-only CI | [ADR: Python 3.12 and PyTorch 2.10.0 CUDA 12.8 ComfyUI image](adr/comfyui_python312_cuda128_image_adr.md) | [Dockerfile](../images/Dockerfile), [CUDA 12.8 Dockerfile](../images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile), [constraints](../config/constraints-cu128.txt), [workflows](../.github/workflows) | [image contract tests](../tests/test_image_contract.py), [smoke verifier](../scripts/verify_image_smoke.py) |
+
 ## Inpainting
 
 | Topic | Document | Implementation | Tests |
