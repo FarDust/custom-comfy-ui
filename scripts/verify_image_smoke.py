@@ -16,6 +16,7 @@ the default entrypoint port (7860) with an isolated custom node mounted at
 /data/config/comfy/custom_nodes.
 The mounted node imports the ComfyUI-Manager dependencies that the base runtime
 does not guarantee, so their absence also fails startup verification.
+Native DA3 and Qwen Image 2.1 registration is verified without loading weights.
 As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 """
 
@@ -32,18 +33,31 @@ from typing import Final
 
 import httpx
 import typer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from rich.console import Console
 
-EXPECTED_COMFYUI_COMMIT: Final = "b0d9708974f50fce7d2448ac84e9260c87f7ade3"
-EXPECTED_COMFYUI_VERSION: Final = "0.11.1"
+EXPECTED_COMFYUI_COMMIT: Final = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
+EXPECTED_COMFYUI_VERSION: Final = "0.47.0"
 EXPECTED_TORCH_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_TORCHVISION_PREFIX: Final = "0.25.0+cu128"
 EXPECTED_TORCHAUDIO_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_CUDA: Final = "12.8"
 EXPECTED_UV_VERSION: Final = "0.12.5"
 CONTAINER_DEFAULT_PORT: Final = 7860
+FUN_CONTROL_NODE_ID: Final = "ZImageFunControlnet"
+FUN_CONTROL_INPUT_TYPES: Final = {"image": "IMAGE", "inpaint_image": "IMAGE", "mask": "MASK"}
+REQUIRED_NATIVE_NODE_INPUTS: Final = {
+    "LoadDA3Model": ("model_name", "weight_dtype"),
+    "DA3Inference": ("da3_model", "image", "resolution"),
+    "DA3Render": ("da3_geometry",),
+    "TextEncodeQwenImage21": ("clip", "prompt", "negative_prompt"),
+    "QwenImage21Cache": ("model", "device", "dtype"),
+    "TextGenerateV2": ("clip", "prompt", "max_length"),
+    "SaveImageAdvanced": ("images", "filename_prefix", "format"),
+    "ModelPatchLoader": ("name",),
+    FUN_CONTROL_NODE_ID: ("model", "model_patch", "vae", "strength"),
+}
 
 SMOKE_NODE_SOURCE: Final = """\
 import chardet
@@ -78,6 +92,16 @@ class SystemInfo(BaseModel):
 
 class SystemStats(BaseModel):
     system: SystemInfo
+
+
+class NativeNodeInputs(BaseModel):
+    required: dict[str, object]
+    optional: dict[str, list[object]] = Field(default_factory=dict)
+
+
+class NativeNodeInfo(BaseModel):
+    name: str
+    input: NativeNodeInputs
 
 
 SystemStats.model_rebuild()
@@ -145,6 +169,36 @@ def verify_static_runtime(image: str, timeout: float = 120.0) -> dict[str, str]:
 def _container_logs(container: str, timeout: float) -> str:
     logs = _run(["docker", "logs", container], check=False, timeout=timeout)
     return f"stdout:\n{logs.stdout}\nstderr:\n{logs.stderr}"
+
+
+def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]:
+    """Confirm the live API has the core schemas used by both native workflows."""
+    for node_id, required_inputs in REQUIRED_NATIVE_NODE_INPUTS.items():
+        try:
+            response = client.get(f"{base_url}/object_info/{node_id}")
+        except httpx.RequestError as error:
+            raise RuntimeError(f"Node {node_id} schema request failed ({type(error).__name__}): {error}") from error
+        if response.status_code != 200:
+            raise RuntimeError(f"Node {node_id} schema returned HTTP {response.status_code}")
+        try:
+            raw = response.json()
+        except ValueError as error:
+            raise RuntimeError(f"Node {node_id} schema returned invalid JSON") from error
+        if not isinstance(raw, dict) or node_id not in raw:
+            raise RuntimeError(f"Required native node {node_id} was not registered")
+        try:
+            schema = NativeNodeInfo.model_validate(raw[node_id])
+        except ValidationError as error:
+            raise RuntimeError(f"Node {node_id} schema is invalid") from error
+        missing_inputs = sorted(set(required_inputs) - schema.input.required.keys())
+        if schema.name != node_id or missing_inputs:
+            raise RuntimeError(f"Node {node_id} schema name or required inputs mismatch: {missing_inputs}")
+        if node_id == FUN_CONTROL_NODE_ID:
+            for socket, expected_type in FUN_CONTROL_INPUT_TYPES.items():
+                socket_schema = schema.input.optional.get(socket)
+                if not socket_schema or socket_schema[0] != expected_type:
+                    raise RuntimeError(f"Node {node_id} requires optional socket {socket} of type {expected_type}")
+    return list(REQUIRED_NATIVE_NODE_INPUTS)
 
 
 def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]:
@@ -231,11 +285,20 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 raise RuntimeError(
                                     f"Expected ComfyUI {EXPECTED_COMFYUI_VERSION}, got {stats.system.comfyui_version}"
                                 )
+                            try:
+                                native_nodes = verify_native_node_schemas(client, base_url)
+                            except RuntimeError as error:
+                                try:
+                                    logs = _container_logs(container_name, cfg.command_timeout_s)
+                                except (OSError, subprocess.SubprocessError) as log_error:
+                                    logs = f"Container logs unavailable ({type(log_error).__name__}): {log_error}"
+                                raise RuntimeError(f"{error}\n{logs}") from error
                             result = {
                                 "host_port": host_port,
                                 "container_port": CONTAINER_DEFAULT_PORT,
                                 "system_stats": stats.model_dump(),
                                 "mounted_custom_node_ping": ping_body,
+                                "native_nodes": native_nodes,
                             }
                             break
                         last_error = f"HTTP {resp.status_code}"

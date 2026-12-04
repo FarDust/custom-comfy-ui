@@ -178,15 +178,32 @@ def test_build_release_notes_verifies_commit_sha_count_and_digest(tmp_path: Path
         )
 
 
-def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("native_failure", "logs_timeout", "primary_message", "log_message"),
+    [
+        (None, False, "Mounted custom node route failed: status=404", "IMPORT_TRACEBACK_SENTINEL"),
+        ("absent", False, "LoadDA3Model was not registered", "IMPORT_TRACEBACK_SENTINEL"),
+        ("absent", True, "LoadDA3Model was not registered", "Container logs unavailable (TimeoutExpired)"),
+        ("transport", True, "LoadDA3Model schema request failed (ReadTimeout)", "Container logs unavailable"),
+    ],
+)
+def test_smoke_parsers_and_cleanup_error_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+    native_failure: str | None,
+    logs_timeout: bool,
+    primary_message: str,
+    log_message: str,
+) -> None:
     assert smoke.parse_python_version_tuple("3.12.3 (main, Jan 1 2026)") == (3, 12)
     assert smoke.parse_python_version_tuple("3.13.1") >= (3, 12)
     assert smoke.parse_published_host_port("127.0.0.1:49152\n") == 49152
     with pytest.raises(RuntimeError):
         smoke.parse_published_host_port("")
 
-    # Simulate /system_stats 200 + /smoke_custom_node/ping 404 -> must attach docker logs AND fail
+    commands = []
+
     def fake_run(cmd: list[str], *, check: bool = True, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd[1])
         if cmd[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="cid123\n", stderr="")
         if cmd[:2] == ["docker", "port"]:
@@ -194,6 +211,8 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
         if cmd[:2] == ["docker", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
         if cmd[:2] == ["docker", "logs"]:
+            if logs_timeout:
+                raise subprocess.TimeoutExpired(cmd, timeout)
             return subprocess.CompletedProcess(cmd, 0, stdout="IMPORT_TRACEBACK_SENTINEL\n", stderr="")
         if cmd[:2] == ["docker", "rm"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rm failed")
@@ -217,10 +236,16 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
                         "system": {
                             "python_version": "3.12.3",
                             "pytorch_version": "2.10.0+cu128",
-                            "comfyui_version": "0.11.1",
+                            "comfyui_version": smoke.EXPECTED_COMFYUI_VERSION,
                         }
                     },
                 )
+            if native_failure and url.endswith("/smoke_custom_node/ping"):
+                return httpx.Response(200, json={"ok": True})
+            if native_failure and url.endswith("/object_info/LoadDA3Model"):
+                if native_failure == "transport":
+                    raise httpx.ReadTimeout("fixture timeout")
+                return httpx.Response(200, json={})
             return httpx.Response(404, text="not found")
 
     monkeypatch.setattr(smoke, "_run", fake_run)
@@ -230,9 +255,71 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
     with pytest.raises(RuntimeError) as excinfo:
         smoke.verify_cpu_http_startup("local:candidate", cfg)
     msg = str(excinfo.value)
-    assert "Mounted custom node route failed: status=404" in msg
-    assert "IMPORT_TRACEBACK_SENTINEL" in msg
+    assert primary_message in msg
+    assert log_message in msg
     assert "Container cleanup failed" in msg
+    assert commands[-2:] == ["logs", "rm"]
+
+
+@pytest.mark.parametrize(
+    ("changed_socket", "reported_type"),
+    [(None, None), ("mask", "IMAGE"), ("mask", None), ("inpaint_image", "MASK"), ("inpaint_image", None)],
+)
+def test_native_node_contract_reports_actual_registered_schemas(
+    changed_socket: str | None, reported_type: str | None
+) -> None:
+    paths = []
+
+    def serve_schema(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        node_id = request.url.path.removeprefix("/object_info/")
+        required = {key: ["FIXTURE"] for key in smoke.REQUIRED_NATIVE_NODE_INPUTS[node_id]}
+        inputs = {"required": required}
+        if node_id == "ZImageFunControlnet":
+            inputs["optional"] = {"image": ["IMAGE"], "inpaint_image": ["IMAGE"], "mask": ["MASK"]}
+            if changed_socket is not None:
+                if reported_type is None:
+                    del inputs["optional"][changed_socket]
+                else:
+                    inputs["optional"][changed_socket] = [reported_type]
+        return httpx.Response(200, json={node_id: {"name": node_id, "input": inputs}})
+
+    with httpx.Client(transport=httpx.MockTransport(serve_schema)) as client:
+        if changed_socket is not None:
+            with pytest.raises(RuntimeError, match=f"requires optional socket {changed_socket} of type"):
+                smoke.verify_native_node_schemas(client, "http://example.test")
+            return
+        result = smoke.verify_native_node_schemas(client, "http://example.test")
+
+    assert {
+        "LoadDA3Model",
+        "DA3Inference",
+        "DA3Render",
+        "TextEncodeQwenImage21",
+        "QwenImage21Cache",
+        "TextGenerateV2",
+        "SaveImageAdvanced",
+    } <= set(result)
+    assert paths == [f"/object_info/{node_id}" for node_id in result]
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "message"),
+    [
+        (404, {}, "schema returned HTTP 404"),
+        (200, {}, "was not registered"),
+        (200, {"LoadDA3Model": {"name": "LoadDA3Model"}}, "schema is invalid"),
+        (
+            200,
+            {"LoadDA3Model": {"name": "LoadDA3Model", "input": {"required": {}}}},
+            "required inputs mismatch",
+        ),
+    ],
+)
+def test_native_node_contract_rejects_missing_or_invalid_schema(status, payload, message) -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, json=payload))
+    with httpx.Client(transport=transport) as client, pytest.raises(RuntimeError, match=message):
+        smoke.verify_native_node_schemas(client, "http://example.test")
 
 
 def test_smoke_cleanup_timeout_preserves_primary_error_and_launch_timeout_cleans_up(
