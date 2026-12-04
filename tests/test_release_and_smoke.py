@@ -178,15 +178,31 @@ def test_build_release_notes_verifies_commit_sha_count_and_digest(tmp_path: Path
         )
 
 
-def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("native_failure", "logs_timeout", "primary_message", "log_message"),
+    [
+        (False, False, "Mounted custom node route failed: status=404", "IMPORT_TRACEBACK_SENTINEL"),
+        (True, False, "LoadDA3Model was not registered", "IMPORT_TRACEBACK_SENTINEL"),
+        (True, True, "LoadDA3Model was not registered", "Container logs unavailable (TimeoutExpired)"),
+    ],
+)
+def test_smoke_parsers_and_cleanup_error_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+    native_failure: bool,
+    logs_timeout: bool,
+    primary_message: str,
+    log_message: str,
+) -> None:
     assert smoke.parse_python_version_tuple("3.12.3 (main, Jan 1 2026)") == (3, 12)
     assert smoke.parse_python_version_tuple("3.13.1") >= (3, 12)
     assert smoke.parse_published_host_port("127.0.0.1:49152\n") == 49152
     with pytest.raises(RuntimeError):
         smoke.parse_published_host_port("")
 
-    # Simulate /system_stats 200 + /smoke_custom_node/ping 404 -> must attach docker logs AND fail
+    commands = []
+
     def fake_run(cmd: list[str], *, check: bool = True, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd[1])
         if cmd[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="cid123\n", stderr="")
         if cmd[:2] == ["docker", "port"]:
@@ -194,6 +210,8 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
         if cmd[:2] == ["docker", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
         if cmd[:2] == ["docker", "logs"]:
+            if logs_timeout:
+                raise subprocess.TimeoutExpired(cmd, timeout)
             return subprocess.CompletedProcess(cmd, 0, stdout="IMPORT_TRACEBACK_SENTINEL\n", stderr="")
         if cmd[:2] == ["docker", "rm"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rm failed")
@@ -221,6 +239,10 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
                         }
                     },
                 )
+            if native_failure and url.endswith("/smoke_custom_node/ping"):
+                return httpx.Response(200, json={"ok": True})
+            if native_failure and url.endswith("/object_info/LoadDA3Model"):
+                return httpx.Response(200, json={})
             return httpx.Response(404, text="not found")
 
     monkeypatch.setattr(smoke, "_run", fake_run)
@@ -230,9 +252,10 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
     with pytest.raises(RuntimeError) as excinfo:
         smoke.verify_cpu_http_startup("local:candidate", cfg)
     msg = str(excinfo.value)
-    assert "Mounted custom node route failed: status=404" in msg
-    assert "IMPORT_TRACEBACK_SENTINEL" in msg
+    assert primary_message in msg
+    assert log_message in msg
     assert "Container cleanup failed" in msg
+    assert commands[-2:] == ["logs", "rm"]
 
 
 def test_native_node_contract_reports_actual_registered_schemas() -> None:

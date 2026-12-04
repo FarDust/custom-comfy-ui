@@ -274,12 +274,20 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 raise RuntimeError(
                                     f"Expected ComfyUI {EXPECTED_COMFYUI_VERSION}, got {stats.system.comfyui_version}"
                                 )
+                            try:
+                                native_nodes = verify_native_node_schemas(client, base_url)
+                            except RuntimeError as error:
+                                try:
+                                    logs = _container_logs(container_name, cfg.command_timeout_s)
+                                except (OSError, subprocess.SubprocessError) as log_error:
+                                    logs = f"Container logs unavailable ({type(log_error).__name__}): {log_error}"
+                                raise RuntimeError(f"{error}\n{logs}") from error
                             result = {
                                 "host_port": host_port,
                                 "container_port": CONTAINER_DEFAULT_PORT,
                                 "system_stats": stats.model_dump(),
                                 "mounted_custom_node_ping": ping_body,
-                                "native_nodes": verify_native_node_schemas(client, base_url),
+                                "native_nodes": native_nodes,
                             }
                             break
                         last_error = f"HTTP {resp.status_code}"
