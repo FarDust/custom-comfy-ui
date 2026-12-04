@@ -24,7 +24,7 @@ RUN mkdir -p /usr/local/lib && \
 ENV LIBRARY_PATH="/usr/local/lib" \
     PATH="/root/.local/bin:${PATH}"
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.5 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1 /uv /uvx /usr/local/bin/
 
 RUN uv tool install comfy-cli && \
     comfy --skip-prompt tracking disable
@@ -47,9 +47,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN python -c "\
 import sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \
 assert sys.version_info >= (3, 12), f'Python >=3.12 required, got {sys.version}'; \
-assert torch.__version__.startswith('2.10.0'), f'Unexpected torch: {torch.__version__}'; \
-assert torchvision.__version__.startswith('0.25.0'), f'Unexpected torchvision: {torchvision.__version__}'; \
-assert torchaudio.__version__.startswith('2.10.0'), f'Unexpected torchaudio: {torchaudio.__version__}'; \
+assert torch.__version__ == '2.10.0+cu128', f'Unexpected torch: {torch.__version__}'; \
+assert torchvision.__version__ == '0.25.0+cu128', f'Unexpected torchvision: {torchvision.__version__}'; \
+assert torchaudio.__version__ == '2.10.0+cu128', f'Unexpected torchaudio: {torchaudio.__version__}'; \
 assert torch.version.cuda == '12.8', f'Unexpected CUDA: {torch.version.cuda}'; \
 print('Verified runtime:', sys.version.split()[0], torch.__version__, torchvision.__version__, torchaudio.__version__, 'aiohttp', aiohttp.__version__)"
 

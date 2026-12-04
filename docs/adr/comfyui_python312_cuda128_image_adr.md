@@ -8,117 +8,150 @@ Both active Dockerfiles in this repository (`images/Dockerfile` and
 floating ComfyUI `master` with unconstrained `torch`, `torchvision`, and
 `torchaudio` dependencies.
 
-Two operational requirements drove this upgrade:
+Three operational requirements drove this upgrade:
 
 1. **Python `>=3.12` floor**: extensions and tooling require Python 3.12 or
    newer, while preserving CUDA 12.8 / cuDNN 9 compatibility without changing
    the GPU runtime family.
-2. **Pull-request build validation without registry credentials**:
-   `deploy-to-gcp.yml` previously routed every pull request directly into
-   `reusable-build.yml` with unconditional Google Cloud Workload Identity
-   authentication and `push: true`. Any pull request without publish secrets
-   (such as automated dependency updates or build-only validation) failed at
-   `google-github-actions/auth` before Docker Buildx could run.
+2. **Pull-request build validation without OIDC/registry credentials**:
+   `deploy-to-gcp.yml` previously routed every pull request into
+   `reusable-build.yml` with `id-token: write` and unconditional Google Cloud
+   Workload Identity authentication (`push: true`). Any pull request without
+   publish permissions (Dependabot, fork PRs, or build-only validation) failed
+   before Docker Buildx could run, and granting `id-token: write` to PR jobs
+   unnecessarily exposed GitHub OIDC token variables to PR-controlled code.
+3. **Signed, non-overwriting release publication**: `.github/workflows/semantic-release.yml`
+   previously ran `semantic-release` on `push` to `main`, creating unsigned
+   lightweight tags, failing to push `refs/notes/semantic-release`, and
+   overwriting the last published version tag (`1.3.0`, `1.3`, `1`, `latest`)
+   on non-release commits.
 
 ## Decision
 
 1. **Pin the first-party PyTorch 2.10.0 / Python 3.12 / CUDA 12.8 / cuDNN 9
    base image by manifest digest** in both active Dockerfiles:
    `pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca`
-   (Ubuntu 24.04, `/usr/local/bin/python` 3.12).
-2. **Update Ubuntu 24.04 system packages**: replace `libgl1-mesa-glx` (removed
-   in Ubuntu 24.04) with `libgl1`, retaining `git`, `curl`, `libglib2.0-0`,
-   `build-essential`, `cmake`, and the `/usr/local/lib/libcuda.so` GNU ld
-   linker script (`GROUP ( libcuda.so.1 )`).
-3. **Pin ComfyUI `v0.11.1` exact commit**
+   (Ubuntu 24.04, `/usr/bin/python` -> `python3.12`).
+2. **Install Ubuntu 24.04 system and build packages** needed by ComfyUI and
+   common native extensions: `git`, `curl`, `libgl1` (replacing removed
+   `libgl1-mesa-glx`), `libglib2.0-0`, `build-essential`, `cmake`, plus the
+   `/usr/local/lib/libcuda.so` GNU ld linker script (`GROUP ( libcuda.so.1 )`).
+   These extend the minimal `git`-only base layer previously in `main`.
+3. **Digest-pin `uv` (`ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1`)**
+   and install Python dependencies using `--break-system-packages` for Ubuntu
+   24.04 PEP 668 compatibility.
+4. **Pin ComfyUI `v0.11.1` exact commit**
    `b0d9708974f50fce7d2448ac84e9260c87f7ade3` and verify `git rev-parse HEAD`
    during the image build.
-4. **Constrain the CUDA 12.8 wheel family** via `config/constraints-cu128.txt`
+5. **Constrain the CUDA 12.8 wheel family** via `config/constraints-cu128.txt`
    (`torch==2.10.0+cu128`, `torchvision==0.25.0+cu128`,
    `torchaudio==2.10.0+cu128`) and `--extra-index-url https://download.pytorch.org/whl/cu128`
-   so installing ComfyUI and node dependencies cannot downgrade or replace the
-   GPU packages. Verify interpreter, CUDA build, and package imports in a
-   build-time check.
-5. **Preserve runtime paths and mount contracts**: keep `/stable-diffusion`,
-   `/stable-diffusion/custom_nodes`, `config/extra_model_paths.yaml`
-   (`base_path: /data`, `custom_nodes: config/comfy/custom_nodes`), and the
-   default entrypoint (`python -u main.py --listen --port 7860`). Third-party
-   custom nodes remain mounted from persistent volumes rather than baked into
-   the public image.
-6. **Separate build-only validation from authenticated publication** in
-   `.github/workflows/deploy-to-gcp.yml` and `.github/workflows/reusable-build.yml`:
-   - `reusable-build.yml` adds `inputs.push` (default `true` so
-     `semantic-release.yml` retains identical release behavior) and fails
-     explicitly if `push=true` is requested without `WIF_PROVIDER` and
-     `GCP_SA_EMAIL`.
-   - `deploy-to-gcp.yml` runs fast `contract-tests` first, then passes
-     `push: ${{ github.event_name != 'pull_request' }}`.
-   - When `push=false`, CI builds and loads the candidate image locally and runs
-     `scripts/verify_image_smoke.py` to assert Python 3.12+, PyTorch 2.10.0+cu128,
-     ComfyUI `v0.11.1`, preserved paths, `--cpu` HTTP `/system_stats` 200, and
-     custom-node discovery from a mounted `/data/config/comfy/custom_nodes`
-     directory.
-   - Pin all GitHub Actions in the modified workflows to full commit SHAs and
-     add `concurrency` and `timeout-minutes`.
-7. **Publish versioned releases exclusively from signed annotated SemVer tags**
-   in `.github/workflows/semantic-release.yml` and `.github/workflows/reusable-build.yml`:
-   - The previous `semantic-release` workflow on `push` to `main` created
-     unsigned lightweight tags, failed pushing `refs/notes/semantic-release`,
-     and overwrote the previous release tag (`1.3.0`, `1.3`, `1`, `latest`) on
-     non-release commits.
-   - `.github/workflows/semantic-release.yml` now triggers only on pushed
-     SemVer tags (`vX.Y.Z`), fails closed unless the tag is an annotated
-     PGP-signed tag verified by GitHub API (`verification.verified == true`,
-     `verification.reason == "valid"`), points to a commit reachable from
-     `origin/main`, and has no existing GitHub Release.
-   - `reusable-build.yml` checks existing Artifact Registry tags before push
-     (`allow_overwrite: false`) so immutable version tags cannot be
-     overwritten, restricts floating tags (`latest`, major, minor) to explicit
-     release callers (`publish_floating_tags: true`), validates and records the
-     pushed `sha256` OCI manifest digest in build metadata, and
-     `publish-github-release` publishes the GitHub Release via
-     `gh release create --verify-tag` with immutable `@sha256:...` digests for
-     every built image.
+   with `--index-strategy unsafe-best-match` so ComfyUI and shared extension
+   dependencies (`av`, `pyhocon`, `sageattention`, `diffusers`, `bitsandbytes`,
+   `omegaconf`, `opencv-python-headless`, `plyfile`, `ftfy`, `scikit-image`,
+   `trimesh`) cannot downgrade or replace the GPU packages. Verify exact
+   `+cu128` versions on `torch`, `torchvision`, and `torchaudio` at build time.
+   Trade-off: `--index-strategy unsafe-best-match` and unlocked transitive/extra
+   packages allow newer non-PyTorch wheel revisions across builds; a follow-up
+   lockfile with hashes can tighten full transitive reproducibility without
+   blocking the Python 3.12 runtime upgrade. Both images continue to run as
+   `root` to preserve existing host volume permissions for `/data`.
+6. **Preserve image-specific compatibility and mount contracts**:
+   - Keep `/stable-diffusion`, `/stable-diffusion/custom_nodes`,
+     `config/extra_model_paths.yaml` (`base_path: /data`,
+     `custom_nodes: config/comfy/custom_nodes`), and the default entrypoint
+     (`python -u main.py --listen --port 7860`).
+   - `images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile` retains system
+     `comfy-cli` installation (`uv pip install --system`) and preinstalled
+     `comfyui-model-manager` (verified in build checks), while
+     `images/Dockerfile` retains `uv tool install comfy-cli` without baking
+     extra custom nodes. Other third-party custom nodes remain mounted from
+     persistent volumes rather than baked into the public images.
+7. **Isolate PR validation from OIDC credentials and build-context secrets**:
+   - `.github/workflows/deploy-to-gcp.yml` grants only `permissions: contents: read`
+     at top level and on `build-pr-images` (no `id-token: write`, no secrets),
+     allowing Dependabot and fork PRs to build and smoke-test both Dockerfiles
+     locally without exposing OIDC tokens.
+   - `scripts/verify_image_smoke.py` verifies static runtime versions (`+cu128`,
+     Python `>=3.12`, pinned ComfyUI commit) and starts the container on its
+     real default port (`7860`, bound to `127.0.0.1:0`) with `--cpu`, read-only
+     `/data:ro`, `--tmpfs /stable-diffusion/user`, and `PYTHONDONTWRITEBYTECODE=1`,
+     capturing container logs on any error and failing if `docker rm -f` fails.
+   - `.dockerignore` and `.gitignore` exclude `gha-creds-*.json` and non-image
+     directories so Google Auth files cannot enter Docker build contexts.
+   - Non-PR branch pushes (`develop`, `staging`, `release/*`) call
+     `reusable-build.yml` with `publish_floating_tags: false` and explicit
+     `checkout_ref: ${{ github.sha }}`.
+8. **Publish versioned releases exclusively from agent-signed annotated SemVer tags**
+   in `.github/workflows/semantic-release.yml`, `.github/workflows/reusable-build.yml`,
+   and `scripts/release_verify.py`:
+   - Triggers only on pushed SemVer tags (`vX.Y.Z`), removing unsigned
+     push-to-main `semantic-release` automation and non-release overwrites.
+   - `scripts/release_verify.py verify-tag` fails closed unless the tag is an
+     annotated PGP-signed tag verified cryptographically against the pinned
+     dedicated agent public key in `docs/agent-signing-public.asc` (primary
+     fingerprint `1AF0DEB701E00FAAC58A16388BA5BDD9DF9E6EBD`, rejecting human or
+     unknown signers), passes GitHub API verification (`verified=true`,
+     `reason=valid`, `.tag == TAG`, `.object.sha == commit_sha == GITHUB_SHA`),
+     is reachable from `origin/main`, and has no existing GitHub Release (HTTP 404).
+   - Floating aliases (`latest`, major, minor) and `--latest` on GitHub Release
+     are published only when the tag is strictly the highest SemVer tag and
+     sits at `origin/main` HEAD, preventing stale or backport tags from rolling
+     `latest` backward.
+   - Every downstream release job checks out the exact verified `commit_sha`.
+   - `reusable-build.yml` builds and runs `scripts/verify_image_smoke.py` BEFORE
+     authenticating to GCP, removes any overwrite bypass (`allow_overwrite`),
+     checks existing Artifact Registry tags (handling `NOT_FOUND` on brand-new
+     packages while failing closed on errors or existing tags), pushes the
+     verified build, asserts a valid `sha256:` OCI manifest digest, and records
+     sanitized `full_image`, `full_image_by_digest`, and `commit_sha` in
+     metadata.
+   - `scripts/release_verify.py render-release-notes` verifies exact artifact
+     count, matching `commit_sha`/`version`/`tag`, and valid `sha256:` digests
+     before `gh release create --verify-tag`.
+   - All GitHub Actions in modified workflows are pinned to 40-char commit SHAs
+     and pass inputs/outputs via `env:` maps to prevent shell injection.
 
 ## Alternatives
 
 - **Keep PyTorch 2.7.1 / 2.8.0 / 2.9.1 official images**: official PyTorch
   Dockerfiles for those releases default to Python 3.11 and fail the Python
   `>=3.12` floor.
-- **Install Python 3.12 side-by-side inside a Python 3.11 PyTorch base**:
-  duplicates the runtime and forces reinstalling the entire CUDA/PyTorch stack
-  on top of an unused base environment. Rejected in favor of the first-party
-  PyTorch 2.10.0 Python 3.12 image.
-- **Bake third-party custom nodes directly into the public Docker image**:
-  couples image rebuilds to plugin releases and introduces third-party code
-  into a public image. Rejected; custom nodes stay on the managed mount
-  configured in `config/extra_model_paths.yaml`.
-- **Disable Docker builds on pull requests**: avoids WIF errors but loses
-  pre-merge validation of Dockerfile changes. Rejected in favor of build-only
-  validation (`push=false`) with an automated CPU startup smoke test.
+- **Keep `semantic-release` on `push` to `main`**: cannot sign tags with the
+  dedicated local agent GPG key without storing private key material in CI
+  secrets, failed pushing `refs/notes/semantic-release`, and overwrote existing
+  version tags on non-release pushes.
+- **Accept any GitHub-verified tag signature without pinning the agent key**:
+  would allow human-signed tags to pass release gates, violating the agent
+  signing boundary. Rejected in favor of pinning `docs/agent-signing-public.asc`.
 
 ## Consequences
 
-- Both Dockerfiles produce deterministic Python 3.12 + PyTorch 2.10.0+cu128 +
-  ComfyUI `v0.11.1` images with verified build-time imports.
-- Pull requests (including dependency updates) build and smoke-test both
-  Dockerfiles on GitHub-hosted Linux runners without requiring GCP publish
-  credentials or pushing unmerged images to Artifact Registry.
-- Branch and release publication keeps the existing WIF authentication,
-  permissions, and public Artifact Registry target unchanged, with sanitized
-  tags and artifact names.
+- Both Dockerfiles produce Python 3.12 + PyTorch 2.10.0+cu128 + ComfyUI
+  `v0.11.1` images with verified build-time and CPU HTTP runtime checks.
+- Pull requests (including Dependabot and forks) validate both Dockerfiles
+  without OIDC permissions or GCP credentials.
+- Merging to `main` no longer auto-publishes unsigned tags or updates
+  `CHANGELOG.md` automatically; legacy `package.json` / `.releaserc.json` files
+  remain unused until removed in a separate cleanup PR.
+- Canonical releases happen by pushing an agent-signed annotated SemVer tag
+  (atomically with `main` when releasing), publishing smoke-verified images
+  with immutable `@sha256:...` digests in GitHub Releases.
 - GPU inference and real model execution remain outside CI and must be verified
   separately during controlled service rollout.
 
 ## Verification
 
 - `tests/test_image_contract.py` verifies both Dockerfiles, `constraints-cu128.txt`,
-  `config/extra_model_paths.yaml`, workflow build-only separation, signed-tag
-  release gates, immutable tag overwrite prevention, digest recording,
-  SHA-pinned actions across all three workflows, and smoke script syntax.
+  `config/extra_model_paths.yaml`, `.dockerignore`/`.gitignore`, PR `contents: read`
+  OIDC isolation, smoke-before-auth publish ordering, verified commit checkout
+  pinning, absence of workflow shell injection, SHA-pinned actions, and script
+  parse/floor/ceiling checks.
+- `tests/test_release_and_smoke.py` unit-tests SemVer validation, GPG `VALIDSIG`
+  fingerprint extraction, strict `is_latest` ordering, GitHub tag/release API
+  binding and non-overwrite errors, metadata `commit_sha`/count/digest
+  verification, and `verify_image_smoke.py` log capture and cleanup failure
+  propagation.
 - `tools/inpaint-run/tests` continues to run in `contract-tests`.
-- Pull-request CI executes `docker/build-push-action` (`push: false`,
-  `load: true`) for both Dockerfiles followed by
-  `scripts/verify_image_smoke.py` verifying Python 3.12+, PyTorch 2.10.0+cu128,
-  ComfyUI `v0.11.1`, `/system_stats` HTTP 200, and mounted custom-node route
-  registration under `/data/config/comfy/custom_nodes`.
+- Pull-request and release CI execute `docker/build-push-action` (`push: false`,
+  `load: true`) and `scripts/verify_image_smoke.py` for both Dockerfiles.

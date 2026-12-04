@@ -1,5 +1,6 @@
-name: Reusable Docker Build
-# Separate build-only validation from authenticated registry push; as decided in docs/adr/comfyui_python312_cuda128_image_adr.md
+name: Reusable Docker Publish
+# Build, smoke-verify, check immutability, and push Docker images with OCI digest verification.
+# As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 
 on:
   workflow_call:
@@ -13,14 +14,10 @@ on:
       tag:
         required: true
         type: string
-      push:
+      checkout_ref:
         required: false
-        type: boolean
-        default: true
-      allow_overwrite:
-        required: false
-        type: boolean
-        default: false
+        type: string
+        default: ''
       publish_floating_tags:
         required: false
         type: boolean
@@ -35,16 +32,12 @@ on:
         default: 'landing-fardust/public-docker'
     secrets:
       WIF_PROVIDER:
-        required: false
+        required: true
       GCP_SA_EMAIL:
-        required: false
+        required: true
 
 permissions:
   contents: read
-
-concurrency:
-  group: reusable-build-${{ github.ref }}-${{ inputs.dockerfile }}
-  cancel-in-progress: ${{ !inputs.push }}
 
 jobs:
   build-and-push:
@@ -53,53 +46,61 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    concurrency:
+      group: reusable-build-${{ github.ref }}-${{ inputs.dockerfile }}
+      cancel-in-progress: false
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        ref: ${{ inputs.checkout_ref || github.sha }}
 
-    - name: Verify publish credentials when push is enabled
-      if: ${{ inputs.push }}
+    - name: Verify checked out commit identity
+      id: checkout-id
+      shell: bash
+      env:
+        EXPECTED_REF: ${{ inputs.checkout_ref }}
+      run: |
+        set -euo pipefail
+        head_sha="$(git rev-parse HEAD)"
+        if [ -n "$EXPECTED_REF" ] && [ "$head_sha" != "$EXPECTED_REF" ]; then
+          echo "::error::Checked out HEAD '${head_sha}' does not match requested checkout_ref '${EXPECTED_REF}'."
+          exit 1
+        fi
+        echo "commit_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+
+    - name: Verify publish credentials
       shell: bash
       env:
         HAS_WIF: ${{ secrets.WIF_PROVIDER != '' }}
         HAS_SA: ${{ secrets.GCP_SA_EMAIL != '' }}
       run: |
+        set -euo pipefail
         if [ "$HAS_WIF" != "true" ] || [ "$HAS_SA" != "true" ]; then
-          echo "::error::Publish mode (push=true) requires WIF_PROVIDER and GCP_SA_EMAIL secrets."
+          echo "::error::Publish requires WIF_PROVIDER and GCP_SA_EMAIL secrets."
           exit 1
         fi
 
-    - name: Reclaim runner disk space for local image load and smoke test
-      if: ${{ !inputs.push }}
+    - name: Reclaim runner disk space for candidate smoke test
       shell: bash
       run: |
+        set -euo pipefail
         df -h /
         sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
         df -h /
 
-    - name: Google Auth
-      if: ${{ inputs.push }}
-      id: auth
-      uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-      with:
-        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-        service_account: ${{ secrets.GCP_SA_EMAIL }}
-
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-    - name: Configure Docker for Artifact Registry
-      if: ${{ inputs.push }}
-      shell: bash
-      run: |
-        gcloud auth configure-docker ${{ inputs.registry }}
 
     - name: Determine image name
       id: image-name
       shell: bash
+      env:
+        DOCKERFILE_PATH: ${{ inputs.dockerfile }}
       run: |
-        dir_name=$(dirname "${{ inputs.dockerfile }}" | sed 's|^images/||')
+        set -euo pipefail
+        dir_name=$(dirname "$DOCKERFILE_PATH" | sed 's|^images/||')
         if [ "$dir_name" = "images" ]; then
           dir_name="comfyui"
         fi
@@ -108,9 +109,16 @@ jobs:
     - name: Generate tags
       id: tags
       shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        REPOSITORY: ${{ inputs.repository }}
+        IMAGE_NAME: ${{ steps.image-name.outputs.name }}
+        RAW_VERSION: ${{ inputs.version }}
+        RAW_TAG: ${{ inputs.tag }}
+        PUBLISH_FLOATING: ${{ inputs.publish_floating_tags }}
       run: |
         set -euo pipefail
-        base_name="${{ inputs.registry }}/${{ inputs.repository }}/${{ steps.image-name.outputs.name }}"
+        base_name="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}"
 
         sanitize_tag () {
           local t="$1"
@@ -119,13 +127,13 @@ jobs:
           echo "${t:0:128}"
         }
 
-        version="$(sanitize_tag "${{ inputs.version }}")"
-        tag="$(sanitize_tag "${{ inputs.tag }}")"
+        version="$(sanitize_tag "$RAW_VERSION")"
+        tag="$(sanitize_tag "$RAW_TAG")"
 
         tags=()
         tags+=("$base_name:$version")
 
-        if [ "${{ inputs.publish_floating_tags }}" = "true" ]; then
+        if [ "$PUBLISH_FLOATING" = "true" ]; then
           tags+=("$base_name:latest")
           if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             major="${BASH_REMATCH[1]}"
@@ -145,11 +153,51 @@ jobs:
           echo "base_name=$base_name"
           echo "version_tag=$version"
           echo "release_tag=$tag"
-          echo "local_tag=local-validate-${{ steps.image-name.outputs.name }}:candidate"
+          echo "local_tag=local-validate-${IMAGE_NAME}:candidate"
         } >> "$GITHUB_OUTPUT"
 
+    - name: Build candidate image locally before publish
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+      with:
+        context: .
+        file: ${{ inputs.dockerfile }}
+        push: false
+        load: true
+        tags: ${{ steps.tags.outputs.local_tag }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        platforms: linux/amd64
+
+    - name: Set up uv for candidate smoke verification
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        version: "0.12.5"
+        python-version: "3.12"
+
+    - name: Verify candidate image runtime and CPU HTTP startup before push
+      shell: bash
+      env:
+        LOCAL_TAG: ${{ steps.tags.outputs.local_tag }}
+      run: |
+        set -euo pipefail
+        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG"
+
+    - name: Google Auth
+      id: auth
+      uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+    - name: Configure Docker for Artifact Registry
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+      run: |
+        set -euo pipefail
+        gcloud auth configure-docker "$REGISTRY" --quiet
+
     - name: Fail closed if immutable release tags already exist
-      if: ${{ inputs.push && !inputs.allow_overwrite }}
       shell: bash
       env:
         BASE_NAME: ${{ steps.tags.outputs.base_name }}
@@ -157,7 +205,17 @@ jobs:
         RELEASE_TAG: ${{ steps.tags.outputs.release_tag }}
       run: |
         set -euo pipefail
-        existing_tags="$(gcloud artifacts docker tags list "${BASE_NAME}" --format="value(tag)" | sed 's#.*/##')"
+        err_file="$(mktemp)"
+        trap 'rm -f "$err_file"' EXIT
+        if existing_raw="$(gcloud artifacts docker tags list "${BASE_NAME}" --format="value(tag)" 2>"$err_file")"; then
+          existing_tags="$(printf '%s\n' "$existing_raw" | sed 's#.*/##')"
+        elif grep -qi "NOT_FOUND" "$err_file"; then
+          existing_tags=""
+        else
+          cat "$err_file" >&2
+          echo "::error::Failed to query existing tags for ${BASE_NAME}; refusing to push."
+          exit 1
+        fi
         for immutable_tag in "${VERSION_TAG}" "${RELEASE_TAG}"; do
           if [ -n "$immutable_tag" ] && printf '%s\n' "$existing_tags" | grep -Fxq "$immutable_tag"; then
             echo "::error::Immutable tag '${immutable_tag}' already exists for ${BASE_NAME}; refusing to overwrite."
@@ -166,7 +224,6 @@ jobs:
         done
 
     - name: Build and push Docker image
-      if: ${{ inputs.push }}
       id: build
       uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
       with:
@@ -183,7 +240,6 @@ jobs:
         platforms: linux/amd64
 
     - name: Verify pushed image digest
-      if: ${{ inputs.push }}
       shell: bash
       env:
         DIGEST: ${{ steps.build.outputs.digest }}
@@ -194,79 +250,46 @@ jobs:
           exit 1
         fi
 
-    - name: Build candidate Docker image without pushing
-      if: ${{ !inputs.push }}
-      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
-      with:
-        context: .
-        file: ${{ inputs.dockerfile }}
-        push: false
-        load: true
-        tags: ${{ steps.tags.outputs.local_tag }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-        platforms: linux/amd64
-
-    - name: Set up uv for candidate smoke verification
-      if: ${{ !inputs.push }}
-      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-      with:
-        version: "0.12.5"
-        python-version: "3.12"
-
-    - name: Verify candidate image runtime and CPU HTTP startup
-      if: ${{ !inputs.push }}
-      shell: bash
-      run: |
-        uv run --script scripts/verify_image_smoke.py "${{ steps.tags.outputs.local_tag }}"
-
     - name: Output image info
       shell: bash
+      env:
+        IMAGE_NAME: ${{ steps.image-name.outputs.name }}
+        VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+        ALL_TAGS: ${{ steps.tags.outputs.tags }}
       run: |
-        echo "Image: ${{ steps.image-name.outputs.name }}"
-        echo "Push enabled: ${{ inputs.push }}"
-        echo "Version: ${{ inputs.version }}"
-        echo "Digest: ${{ steps.build.outputs.digest }}"
-        echo "Tags: ${{ inputs.push && steps.tags.outputs.tags || steps.tags.outputs.local_tag }}"
-
-    - name: Compute safe metadata name
-      id: meta
-      shell: bash
-      run: |
-        ver="${{ inputs.version }}"
-        safe="$ver"
-        safe="${safe//\//-}"
-        safe="${safe//:/-}"
-        safe="${safe// /_}"
-        echo "safe_version=$safe" >> "$GITHUB_OUTPUT"
+        set -euo pipefail
+        echo "Image: ${IMAGE_NAME}"
+        echo "Version: ${VERSION_TAG}"
+        echo "Digest: ${DIGEST}"
+        echo "Tags: ${ALL_TAGS}"
 
     - name: Save build metadata
+      id: meta
       shell: bash
       env:
         IMAGE_NAME: ${{ steps.image-name.outputs.name }}
         VERSION: ${{ inputs.version }}
+        VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
         TAG: ${{ inputs.tag }}
-        PUSH_ENABLED: ${{ inputs.push }}
         REGISTRY: ${{ inputs.registry }}
         REPOSITORY: ${{ inputs.repository }}
         DIGEST: ${{ steps.build.outputs.digest }}
-        ALL_TAGS: ${{ inputs.push && steps.tags.outputs.tags || steps.tags.outputs.local_tag }}
-        COMMIT_SHA: ${{ github.sha }}
+        ALL_TAGS: ${{ steps.tags.outputs.tags }}
+        COMMIT_SHA: ${{ steps.checkout-id.outputs.commit_sha }}
         BRANCH: ${{ github.ref_name }}
-        SAFE_VERSION: ${{ steps.meta.outputs.safe_version }}
       run: |
         set -euo pipefail
-        file="build-metadata-${IMAGE_NAME}-${SAFE_VERSION}.json"
-        full_image="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}:${VERSION}"
-        full_image_by_digest=""
-        if [ -n "${DIGEST}" ]; then
-          full_image_by_digest="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}@${DIGEST}"
-        fi
+        safe="${VERSION_TAG}"
+        file="build-metadata-${IMAGE_NAME}-${safe}.json"
+        full_image="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}:${VERSION_TAG}"
+        full_image_by_digest="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}@${DIGEST}"
         jq -n \
           --arg image_name "$IMAGE_NAME" \
           --arg version "$VERSION" \
+          --arg version_tag "$VERSION_TAG" \
           --arg tag "$TAG" \
-          --argjson push "$PUSH_ENABLED" \
+          --argjson push true \
           --arg registry "$REGISTRY" \
           --arg repository "$REPOSITORY" \
           --arg digest "$DIGEST" \
@@ -279,6 +302,7 @@ jobs:
           '{
             image_name: $image_name,
             version: $version,
+            version_tag: $version_tag,
             tag: $tag,
             push: $push,
             registry: $registry,
@@ -291,10 +315,14 @@ jobs:
             commit_sha: $commit_sha,
             branch: $branch
           }' > "$file"
+        {
+          echo "safe_version=${safe}"
+          echo "metadata_file=${file}"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Upload build metadata
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: build-metadata-${{ steps.image-name.outputs.name }}-${{ steps.meta.outputs.safe_version }}
-        path: build-metadata-${{ steps.image-name.outputs.name }}-${{ steps.meta.outputs.safe_version }}.json
+        path: ${{ steps.meta.outputs.metadata_file }}
         retention-days: 90
