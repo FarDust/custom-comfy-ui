@@ -21,11 +21,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -p /usr/local/lib && \
     printf "/* GNU ld script */\nGROUP ( libcuda.so.1 )\n" > /usr/local/lib/libcuda.so
 
-ENV LIBRARY_PATH="/usr/local/lib:${LIBRARY_PATH}" \
+ENV LIBRARY_PATH="/usr/local/lib" \
     PATH="/root/.local/bin:${PATH}"
 
-RUN python -m pip install --no-cache-dir uv && \
-    uv tool install comfy-cli && \
+COPY --from=ghcr.io/astral-sh/uv:0.12.5 /uv /uvx /usr/local/bin/
+
+RUN uv tool install comfy-cli && \
     comfy --skip-prompt tracking disable
 
 COPY config/constraints-cu128.txt /tmp/constraints-cu128.txt
@@ -33,7 +34,7 @@ COPY config/constraints-cu128.txt /tmp/constraints-cu128.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
     git clone --depth 1 --branch "${COMFYUI_TAG}" https://github.com/Comfy-Org/ComfyUI.git "${ROOT}" && \
     test "$(git -C "${ROOT}" rev-parse HEAD)" = "${COMFYUI_COMMIT}" && \
-    uv pip install --system --python /usr/local/bin/python \
+    uv pip install --system --break-system-packages --python "$(command -v python)" \
       --extra-index-url https://download.pytorch.org/whl/cu128 \
       --index-strategy unsafe-best-match \
       -c /tmp/constraints-cu128.txt \
@@ -46,7 +47,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN python -c "\
 import sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \
 assert sys.version_info >= (3, 12), f'Python >=3.12 required, got {sys.version}'; \
-assert torch.__version__ == '2.10.0+cu128', f'Unexpected torch: {torch.__version__}'; \
+assert torch.__version__.startswith('2.10.0'), f'Unexpected torch: {torch.__version__}'; \
 assert torchvision.__version__.startswith('0.25.0'), f'Unexpected torchvision: {torchvision.__version__}'; \
 assert torchaudio.__version__.startswith('2.10.0'), f'Unexpected torchaudio: {torchaudio.__version__}'; \
 assert torch.version.cuda == '12.8', f'Unexpected CUDA: {torch.version.cuda}'; \
@@ -57,7 +58,7 @@ WORKDIR ${ROOT}
 COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml
 
 ENV NVIDIA_VISIBLE_DEVICES=all \
-    PYTHONPATH="${PYTHONPATH}:${ROOT}" \
+    PYTHONPATH="${ROOT}" \
     CLI_ARGS=""
 
 ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860"]

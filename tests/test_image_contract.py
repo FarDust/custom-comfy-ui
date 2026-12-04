@@ -30,6 +30,8 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert "git checkout master" not in text
     assert "libgl1-mesa-glx" not in text, "Ubuntu 24.04 base requires libgl1, not libgl1-mesa-glx"
     assert "libgl1" in text
+    assert "ghcr.io/astral-sh/uv:0.12.5" in text
+    assert "--break-system-packages" in text
     assert "/usr/local/lib/libcuda.so" in text
     assert "COPY config/constraints-cu128.txt /tmp/constraints-cu128.txt" in text
     assert "https://download.pytorch.org/whl/cu128" in text
