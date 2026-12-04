@@ -1,10 +1,29 @@
 name: Deploy to GCP Artifact Registry
+# PRs run build-only validation (push=false); branch pushes retain authenticated publish.
+# As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 
 on:
   push:
     branches: [ develop, staging, release/* ]
+    paths:
+      - 'images/**'
+      - 'config/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'tools/**'
+      - '.github/workflows/deploy-to-gcp.yml'
+      - '.github/workflows/reusable-build.yml'
   pull_request:
     branches: [ main, master, develop, staging ]
+    paths:
+      - 'images/**'
+      - 'config/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'docs/**'
+      - '.github/workflows/deploy-to-gcp.yml'
+      - '.github/workflows/reusable-build.yml'
 
 env:
   REGISTRY: us-central1-docker.pkg.dev
@@ -14,26 +33,60 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: deploy-to-gcp-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  contract-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        version: "0.12.5"
+        python-version: "3.12"
+        enable-cache: true
+
+    - name: Run image and workflow contract tests
+      run: uv run --python 3.12 --with pytest --with pyyaml pytest -q tests
+
+    - name: Run inpaint-run tests
+      working-directory: tools/inpaint-run
+      run: |
+        uv sync --locked --dev
+        uv run --locked pytest -q tests
+
   discover-dockerfiles:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       dockerfiles: ${{ steps.get-dockerfiles.outputs.files }}
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         fetch-depth: 0
 
     - name: Get Dockerfiles
       id: get-dockerfiles
       run: |
-        # Find all Dockerfiles in the images directory
-        dockerfiles=$(find images -name "Dockerfile" -type f | jq -R -s -c 'split("\n")[:-1]')
-        echo "files=$dockerfiles" >> $GITHUB_OUTPUT
+        dockerfiles=$(find images -name "Dockerfile" -type f | sort | jq -R -s -c 'split("\n")[:-1]')
+        echo "files=$dockerfiles" >> "$GITHUB_OUTPUT"
 
   determine-version:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -41,23 +94,17 @@ jobs:
     - name: Determine version and tag
       id: version
       run: |
-        # Get branch name
         branch_name=${GITHUB_REF#refs/heads/}
-        
-        # Generate Docker-specific versioning with timestamp
         timestamp=$(date +%Y%m%d-%H%M%S)
-        short_sha=${GITHUB_SHA::8}
-        
-        # All branches in this workflow get branch-specific versioning
         version="0.0.0-${branch_name}.${timestamp}"
         tag="${branch_name}-${timestamp}"
-        
-        echo "version=$version" >> $GITHUB_OUTPUT
-        echo "tag=$tag" >> $GITHUB_OUTPUT
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build-images:
-    needs: [discover-dockerfiles, determine-version]
+    needs: [contract-tests, discover-dockerfiles, determine-version]
     strategy:
+      fail-fast: true
       matrix:
         dockerfile: ${{ fromJSON(needs.discover-dockerfiles.outputs.dockerfiles) }}
     uses: ./.github/workflows/reusable-build.yml
@@ -65,8 +112,7 @@ jobs:
       dockerfile: ${{ matrix.dockerfile }}
       version: ${{ needs.determine-version.outputs.version }}
       tag: ${{ needs.determine-version.outputs.tag }}
+      push: ${{ github.event_name != 'pull_request' }}
     secrets:
       WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
       GCP_SA_EMAIL: ${{ secrets.GCP_SA_EMAIL }}
-
- 

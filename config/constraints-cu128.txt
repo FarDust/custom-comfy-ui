@@ -1,0 +1,6 @@
+# Constrain the PyTorch 2.10.0 CUDA 12.8 cp312 wheel family during image builds
+# so ComfyUI requirements and extra node packages cannot replace or downgrade the GPU stack.
+# As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
+torch==2.10.0+cu128
+torchvision==0.25.0+cu128
+torchaudio==2.10.0+cu128
