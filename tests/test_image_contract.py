@@ -147,9 +147,20 @@ def test_release_workflow_pins_verified_commit_and_serializes_promotion() -> Non
 
     pub_job = rel["jobs"]["publish-github-release"]
     assert pub_job["concurrency"] == {"group": "release-promote", "cancel-in-progress": False}
+    assert pub_job["permissions"] == {"contents": "write"}
     pub_steps = {s["name"]: s for s in pub_job["steps"]}
     assert "check-promotion" in pub_steps["Re-verify remote tag identity and live latest eligibility"]["run"]
     assert "git ls-remote origin" in pub_steps["Publish GitHub Release with verified image digests"]["run"]
+
+    promo_job = rel["jobs"]["promote-floating-aliases"]
+    assert promo_job["needs"] == ["validate-release-tag", "publish-github-release"]
+    assert promo_job["concurrency"] == {"group": "release-alias-promote", "cancel-in-progress": False}
+    promo_steps = {s["name"]: s for s in promo_job["steps"]}
+    promo_run = promo_steps["Promote floating Artifact Registry aliases via OCI imagetools"]["run"]
+    assert "docker buildx imagetools create" in promo_run
+    assert "--prefer-index=false" in promo_run
+    assert "docker buildx imagetools inspect" in promo_run
+    assert "gcloud artifacts docker tags add" not in promo_run
 
 
 def test_no_unquoted_expression_injection_in_run_blocks() -> None:

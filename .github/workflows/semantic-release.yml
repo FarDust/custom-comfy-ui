@@ -141,7 +141,8 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
-      id-token: write
+    outputs:
+      is_latest: ${{ steps.promo.outputs.is_latest }}
     steps:
       - name: Checkout verified release commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -199,37 +200,6 @@ jobs:
             --expected-count "$EXPECTED_IMAGE_COUNT" \
             --output release-notes.md
 
-      - name: Google Auth for serialized floating alias promotion
-        if: ${{ steps.promo.outputs.is_latest == 'true' }}
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
-          service_account: ${{ secrets.GCP_SA_EMAIL }}
-
-      - name: Promote floating Artifact Registry aliases for verified latest release
-        if: ${{ steps.promo.outputs.is_latest == 'true' }}
-        shell: bash
-        env:
-          VERSION: ${{ needs.validate-release-tag.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Invalid SemVer version '${VERSION}' for floating alias promotion."
-            exit 1
-          fi
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-          for f in ./metadata/build-metadata-*.json; do
-            registry="$(jq -er '.registry' "$f")"
-            repository="$(jq -er '.repository' "$f")"
-            image_name="$(jq -er '.image_name' "$f")"
-            digest="$(jq -er '.digest' "$f")"
-            base="${registry}/${repository}/${image_name}"
-            for alias_tag in latest "$major" "$minor"; do
-              gcloud artifacts docker tags add "${base}@${digest}" "${base}:${alias_tag}" --quiet
-            done
-          done
-
       - name: Publish GitHub Release with verified image digests
         shell: bash
         env:
@@ -257,3 +227,111 @@ jobs:
               --title "${TAG}" \
               --notes-file release-notes.md
           fi
+
+  promote-floating-aliases:
+    needs: [validate-release-tag, publish-github-release]
+    if: ${{ needs.publish-github-release.outputs.is_latest == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-alias-promote
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout verified release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.validate-release-tag.outputs.commit_sha }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.12.5"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Re-verify live latest eligibility before moving floating aliases
+        id: promo
+        shell: bash
+        env:
+          TAG: ${{ needs.validate-release-tag.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate-release-tag.outputs.commit_sha }}
+          TAG_SHA: ${{ needs.validate-release-tag.outputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          uv run --script scripts/release_verify.py check-promotion \
+            --tag "$TAG" \
+            --commit-sha "$COMMIT_SHA" \
+            --tag-sha "$TAG_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Download build metadata
+        if: ${{ steps.promo.outputs.is_latest == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: build-metadata-*
+          path: ./metadata
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        if: ${{ steps.promo.outputs.is_latest == 'true' }}
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Google Auth for OCI floating alias promotion
+        if: ${{ steps.promo.outputs.is_latest == 'true' }}
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Promote floating Artifact Registry aliases via OCI imagetools
+        if: ${{ steps.promo.outputs.is_latest == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-release-tag.outputs.version }}
+          COMMIT_SHA: ${{ needs.validate-release-tag.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid SemVer version '${VERSION}' for floating alias promotion."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          configured_registries=""
+          for f in ./metadata/build-metadata-*.json; do
+            meta_commit="$(jq -er '.commit_sha' "$f")"
+            if [ "$meta_commit" != "$COMMIT_SHA" ]; then
+              echo "::error::Metadata ${f} commit_sha '${meta_commit}' != '${COMMIT_SHA}'."
+              exit 1
+            fi
+            registry="$(jq -er '.registry' "$f")"
+            repository="$(jq -er '.repository' "$f")"
+            image_name="$(jq -er '.image_name' "$f")"
+            digest="$(jq -er '.digest' "$f")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid digest '${digest}' in ${f}."
+              exit 1
+            fi
+            if [[ ",${configured_registries}," != *",${registry},"* ]]; then
+              gcloud auth configure-docker "$registry" --quiet
+              configured_registries="${configured_registries},${registry}"
+            fi
+            base="${registry}/${repository}/${image_name}"
+            docker buildx imagetools create \
+              --prefer-index=false \
+              --tag "${base}:latest" \
+              --tag "${base}:${major}" \
+              --tag "${base}:${minor}" \
+              "${base}@${digest}"
+            for alias_tag in latest "$major" "$minor"; do
+              actual_digest="$(docker buildx imagetools inspect "${base}:${alias_tag}" --format '{{.Manifest.Digest}}')"
+              if [ "$actual_digest" != "$digest" ]; then
+                echo "::error::Promoted alias ${base}:${alias_tag} resolved to '${actual_digest}', expected '${digest}'."
+                exit 1
+              fi
+            done
+          done
