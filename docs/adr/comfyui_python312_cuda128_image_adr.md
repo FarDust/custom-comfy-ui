@@ -67,6 +67,15 @@ Three operational requirements drove this upgrade:
      `images/Dockerfile` retains `uv tool install comfy-cli` without baking
      extra custom nodes. Other third-party custom nodes remain mounted from
      persistent volumes rather than baked into the public images.
+   - Install the [ComfyUI-Manager 3.39.2 runtime requirements](https://github.com/Comfy-Org/ComfyUI-Manager/blob/f4fa394e0f03b013f1068c96cff168ad10bd0410/requirements.txt)
+     under the same CUDA constraints in both variants. Its mounted node failed
+     before registering HTTP routes because runtime imports such as `toml`
+     were missing. Pin the additional dependencies and resolve requirements
+     shared with ComfyUI together. Pin the Python uv package to the digest-
+     pinned uv CLI version because Manager invokes it via `python -m uv`.
+     The Manager code and configuration remain
+     on the data mount. A synthetic mounted node imports `git`, `github`,
+     `nio`, `toml` and `chardet` before registering the smoke endpoint.
 7. **Isolate PR validation from OIDC credentials and build-context secrets**:
    - `.github/workflows/deploy-to-gcp.yml` grants only `permissions: contents: read`
      at top level and on `build-pr-images` (no `id-token: write`, no secrets),
