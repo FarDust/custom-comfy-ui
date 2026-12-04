@@ -108,9 +108,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
     with tempfile.TemporaryDirectory(prefix="comfyui-smoke-") as tmp:
         root = Path(tmp)
         custom_nodes = root / "data" / "config" / "comfy" / "custom_nodes" / "smoke_node"
-        user_dir = root / "user"
         custom_nodes.mkdir(parents=True)
-        user_dir.mkdir(parents=True)
         (custom_nodes / "__init__.py").write_text(SMOKE_NODE_SOURCE, encoding="utf-8", newline="\n")
 
         container = _run(
@@ -118,12 +116,14 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                 "docker",
                 "run",
                 "-d",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
                 "-p",
                 f"127.0.0.1:{cfg.host_port}:8188",
                 "-v",
-                f"{root / 'data'}:/data",
-                "-v",
-                f"{user_dir}:/stable-diffusion/user",
+                f"{root / 'data'}:/data:ro",
+                "--tmpfs",
+                "/stable-diffusion/user",
                 image,
                 "--cpu",
                 "--listen",
