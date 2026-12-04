@@ -158,6 +158,8 @@ def test_release_workflow_pins_verified_commit_and_serializes_promotion() -> Non
     promo_steps = {s["name"]: s for s in promo_job["steps"]}
     promo_run = promo_steps["Promote floating Artifact Registry aliases via OCI imagetools"]["run"]
     assert "docker buildx imagetools create" in promo_run
+    assert "--prefer-index=false" in promo_run
+    assert "docker buildx imagetools inspect" in promo_run
     assert "gcloud artifacts docker tags add" not in promo_run
 
 

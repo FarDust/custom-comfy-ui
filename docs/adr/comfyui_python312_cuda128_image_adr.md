@@ -111,9 +111,11 @@ Three operational requirements drove this upgrade:
      before `publish-github-release` creates the GitHub Release via
      `gh release create --verify-tag` (decoupled from floating alias updates).
    - A separate serialized `promote-floating-aliases` job updates `:latest`,
-     `:major`, and `:minor` via `docker buildx imagetools create` using the
-     existing Docker OCI writer credentials (requiring no `artifactregistry.tags.delete`
-     IAM expansion).
+     `:major`, and `:minor` via `docker buildx imagetools create --prefer-index=false`
+     using the existing Docker OCI writer credentials (preserving direct manifest
+     digests without wrapping in an OCI index and requiring no
+     `artifactregistry.tags.delete` IAM expansion), then verifies each promoted
+     alias resolves to the exact immutable manifest digest.
    - All GitHub Actions in modified workflows are pinned to 40-char commit SHAs
      and pass inputs/outputs via `env:` maps to prevent shell injection.
 

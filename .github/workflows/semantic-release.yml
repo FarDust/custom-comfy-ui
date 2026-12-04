@@ -322,8 +322,16 @@ jobs:
             fi
             base="${registry}/${repository}/${image_name}"
             docker buildx imagetools create \
+              --prefer-index=false \
               --tag "${base}:latest" \
               --tag "${base}:${major}" \
               --tag "${base}:${minor}" \
               "${base}@${digest}"
+            for alias_tag in latest "$major" "$minor"; do
+              actual_digest="$(docker buildx imagetools inspect "${base}:${alias_tag}" --format '{{.Manifest.Digest}}')"
+              if [ "$actual_digest" != "$digest" ]; then
+                echo "::error::Promoted alias ${base}:${alias_tag} resolved to '${actual_digest}', expected '${digest}'."
+                exit 1
+              fi
+            done
           done
