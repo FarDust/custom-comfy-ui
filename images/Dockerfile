@@ -30,7 +30,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48a
 RUN uv tool install comfy-cli && \
     comfy --skip-prompt tracking disable
 
-COPY config/constraints-cu128.txt /tmp/constraints-cu128.txt
+COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     git clone --depth 1 --branch "${COMFYUI_TAG}" https://github.com/Comfy-Org/ComfyUI.git "${ROOT}" && \
@@ -40,10 +40,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       --index-strategy unsafe-best-match \
       -c /tmp/constraints-cu128.txt \
       -r "${ROOT}/requirements.txt" \
+      -r /tmp/requirements-mounted-manager.txt \
       av pyhocon sageattention diffusers bitsandbytes \
       omegaconf opencv-python-headless \
       plyfile ftfy scikit-image trimesh && \
-    rm -f /tmp/constraints-cu128.txt
+    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt
 
 RUN python -c "\
 import sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \

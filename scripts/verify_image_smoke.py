@@ -14,6 +14,8 @@ Checks interpreter floor (>=3.12), pinned PyTorch CUDA 12.8 wheel family, pinned
 ComfyUI commit, preserved model/custom_nodes paths, and live CPU HTTP startup on
 the default entrypoint port (7860) with an isolated custom node mounted at
 /data/config/comfy/custom_nodes.
+The mounted node imports the ComfyUI-Manager dependencies that the base runtime
+does not guarantee, so their absence also fails startup verification.
 As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 """
 
@@ -40,9 +42,15 @@ EXPECTED_TORCH_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_TORCHVISION_PREFIX: Final = "0.25.0+cu128"
 EXPECTED_TORCHAUDIO_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_CUDA: Final = "12.8"
+EXPECTED_UV_VERSION: Final = "0.12.5"
 CONTAINER_DEFAULT_PORT: Final = 7860
 
 SMOKE_NODE_SOURCE: Final = """\
+import chardet
+import git
+import github
+import nio
+import toml
 from aiohttp import web
 from server import PromptServer
 
@@ -122,9 +130,13 @@ def verify_static_runtime(image: str, timeout: float = 120.0) -> dict[str, str]:
         "assert 'base_path: /data' in yaml_text and 'custom_nodes: config/comfy/custom_nodes' in yaml_text; "
         "assert pathlib.Path('/stable-diffusion/custom_nodes').is_dir(); "
         "assert pathlib.Path('/usr/local/lib/libcuda.so').is_file(); "
+        "uv_cli = subprocess.check_output(['uv', '--version'], text=True).split()[1]; "
+        "uv_module = subprocess.check_output([sys.executable, '-m', 'uv', '--version'], text=True).split()[1]; "
+        f"assert uv_cli == uv_module == '{EXPECTED_UV_VERSION}', (uv_cli, uv_module); "
         "print(json.dumps({'python': sys.version.split()[0], 'torch': torch.__version__, "
         "'cuda': torch.version.cuda, 'torchvision': torchvision.__version__, "
-        "'torchaudio': torchaudio.__version__, 'aiohttp': aiohttp.__version__, 'comfyui_head': head}))"
+        "'torchaudio': torchaudio.__version__, 'aiohttp': aiohttp.__version__, 'uv': uv_module, "
+        "'comfyui_head': head}))"
     )
     proc = _run(["docker", "run", "--rm", "--entrypoint", "python", image, "-c", probe], timeout=timeout)
     return json.loads(proc.stdout.strip().splitlines()[-1])

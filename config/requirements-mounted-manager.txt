@@ -1,0 +1,13 @@
+# ComfyUI-Manager 3.39.2 runtime, documented in docs/adr/comfyui_python312_cuda128_image_adr.md.
+# Upstream: https://github.com/Comfy-Org/ComfyUI-Manager/blob/f4fa394e0f03b013f1068c96cff168ad10bd0410/requirements.txt
+GitPython==3.2.1
+PyGithub==2.11.0
+matrix-nio==0.26.0
+transformers
+huggingface-hub
+typer
+rich
+typing-extensions
+toml==0.10.2
+uv
+chardet==7.7.0

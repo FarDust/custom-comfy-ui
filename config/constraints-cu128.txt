@@ -4,3 +4,5 @@
 torch==2.10.0+cu128
 torchvision==0.25.0+cu128
 torchaudio==2.10.0+cu128
+# Manager invokes python -m uv. Match the digest-pinned uv binary in both Dockerfiles.
+uv==0.12.5

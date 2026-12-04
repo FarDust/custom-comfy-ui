@@ -38,7 +38,8 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert "PIP_BREAK_SYSTEM_PACKAGES=1" in text
     assert "--break-system-packages" in text
     assert "/usr/local/lib/libcuda.so" in text
-    assert "COPY config/constraints-cu128.txt /tmp/constraints-cu128.txt" in text
+    assert "COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/" in text
+    assert "-r /tmp/requirements-mounted-manager.txt" in text
     assert "https://download.pytorch.org/whl/cu128" in text
     assert "COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml" in text
     assert 'ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860"]' in text
@@ -55,7 +56,7 @@ def test_cuda_dockerfile_preserves_system_comfy_cli_and_model_manager() -> None:
     assert "comfy --skip-prompt node registry-install comfyui-model-manager" in text
 
 
-def test_constraints_pin_official_cu128_wheel_family() -> None:
+def test_constraints_pin_official_cu128_wheel_family_and_uv() -> None:
     lines = [
         line.strip()
         for line in (REPO_ROOT / "config" / "constraints-cu128.txt").read_text(encoding="utf-8").splitlines()
@@ -65,6 +66,7 @@ def test_constraints_pin_official_cu128_wheel_family() -> None:
         "torch==2.10.0+cu128",
         "torchvision==0.25.0+cu128",
         "torchaudio==2.10.0+cu128",
+        "uv==0.12.5",
     ]
 
 

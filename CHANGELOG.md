@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Container fixes
+
+- Include ComfyUI-Manager 3.39.2 dependencies in both images and verify they load when imported by a mounted custom node.
+
 ### Features
 
 - `workflows/inpaint-crop-stitch.json`: FLUX.1 Fill dev inpainting with Inpaint Crop and Stitch (API format).
