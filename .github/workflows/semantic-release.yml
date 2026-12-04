@@ -234,7 +234,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: release-promote
+      group: release-alias-promote
       cancel-in-progress: false
     permissions:
       contents: read

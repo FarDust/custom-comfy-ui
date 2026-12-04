@@ -154,7 +154,7 @@ def test_release_workflow_pins_verified_commit_and_serializes_promotion() -> Non
 
     promo_job = rel["jobs"]["promote-floating-aliases"]
     assert promo_job["needs"] == ["validate-release-tag", "publish-github-release"]
-    assert promo_job["concurrency"] == {"group": "release-promote", "cancel-in-progress": False}
+    assert promo_job["concurrency"] == {"group": "release-alias-promote", "cancel-in-progress": False}
     promo_steps = {s["name"]: s for s in promo_job["steps"]}
     promo_run = promo_steps["Promote floating Artifact Registry aliases via OCI imagetools"]["run"]
     assert "docker buildx imagetools create" in promo_run
