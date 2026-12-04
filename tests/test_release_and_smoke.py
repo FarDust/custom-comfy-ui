@@ -247,7 +247,15 @@ def test_native_node_contract_reports_actual_registered_schemas() -> None:
     with httpx.Client(transport=httpx.MockTransport(serve_schema)) as client:
         result = smoke.verify_native_node_schemas(client, "http://example.test")
 
-    assert {"LoadDA3Model", "DA3Inference", "DA3Render", "TextEncodeQwenImage21", "QwenImage21Cache"} <= set(result)
+    assert {
+        "LoadDA3Model",
+        "DA3Inference",
+        "DA3Render",
+        "TextEncodeQwenImage21",
+        "QwenImage21Cache",
+        "TextGenerateV2",
+        "SaveImageAdvanced",
+    } <= set(result)
     assert paths == [f"/object_info/{node_id}" for node_id in result]
 
 

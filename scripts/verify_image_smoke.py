@@ -51,6 +51,8 @@ REQUIRED_NATIVE_NODE_INPUTS: Final = {
     "DA3Render": ("da3_geometry",),
     "TextEncodeQwenImage21": ("clip", "prompt", "negative_prompt"),
     "QwenImage21Cache": ("model", "device", "dtype"),
+    "TextGenerateV2": ("clip", "prompt", "max_length"),
+    "SaveImageAdvanced": ("images", "filename_prefix", "format"),
     "ModelPatchLoader": ("name",),
     "ZImageFunControlnet": ("model", "model_patch", "vae", "strength"),
 }
