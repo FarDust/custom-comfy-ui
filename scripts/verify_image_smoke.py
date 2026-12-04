@@ -24,6 +24,7 @@ import re
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Final
 
@@ -142,30 +143,34 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
         custom_nodes.mkdir(parents=True)
         (custom_nodes / "__init__.py").write_text(SMOKE_NODE_SOURCE, encoding="utf-8", newline="\n")
 
-        container = _run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "-e",
-                "PYTHONDONTWRITEBYTECODE=1",
-                "-p",
-                f"127.0.0.1:0:{CONTAINER_DEFAULT_PORT}",
-                "-v",
-                f"{root / 'data'}:/data:ro",
-                "--tmpfs",
-                "/stable-diffusion/user",
-                image,
-                "--cpu",
-            ],
-            timeout=cfg.command_timeout_s,
-        ).stdout.strip()
-
+        container_name = f"comfyui-smoke-{uuid.uuid4().hex[:12]}"
+        launched = False
         primary_error: Exception | None = None
         result: dict[str, object] | None = None
         try:
+            launched = True
+            _run(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    container_name,
+                    "-e",
+                    "PYTHONDONTWRITEBYTECODE=1",
+                    "-p",
+                    f"127.0.0.1:0:{CONTAINER_DEFAULT_PORT}",
+                    "-v",
+                    f"{root / 'data'}:/data:ro",
+                    "--tmpfs",
+                    "/stable-diffusion/user",
+                    image,
+                    "--cpu",
+                ],
+                timeout=cfg.command_timeout_s,
+            )
             port_proc = _run(
-                ["docker", "port", container, f"{CONTAINER_DEFAULT_PORT}/tcp"],
+                ["docker", "port", container_name, f"{CONTAINER_DEFAULT_PORT}/tcp"],
                 timeout=cfg.command_timeout_s,
             )
             host_port = parse_published_host_port(port_proc.stdout)
@@ -176,14 +181,14 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
             with httpx.Client(timeout=5.0, trust_env=False) as client:
                 while time.monotonic() < deadline:
                     state = _run(
-                        ["docker", "inspect", "-f", "{{.State.Running}}", container],
+                        ["docker", "inspect", "-f", "{{.State.Running}}", container_name],
                         check=False,
                         timeout=cfg.command_timeout_s,
                     ).stdout.strip()
                     if state != "true":
                         raise RuntimeError(
                             f"Candidate container exited before readiness:\n"
-                            f"{_container_logs(container, cfg.command_timeout_s)}"
+                            f"{_container_logs(container_name, cfg.command_timeout_s)}"
                         )
                     try:
                         resp = client.get(f"{base_url}/system_stats")
@@ -193,13 +198,13 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                             if ping.status_code != 200:
                                 raise RuntimeError(
                                     f"Mounted custom node route failed: status={ping.status_code} "
-                                    f"body={ping.text}\n{_container_logs(container, cfg.command_timeout_s)}"
+                                    f"body={ping.text}\n{_container_logs(container_name, cfg.command_timeout_s)}"
                                 )
                             ping_body = ping.json()
                             if ping_body.get("ok") is not True:
                                 raise RuntimeError(
                                     f"Unexpected custom node payload: {ping_body}\n"
-                                    f"{_container_logs(container, cfg.command_timeout_s)}"
+                                    f"{_container_logs(container_name, cfg.command_timeout_s)}"
                                 )
                             if parse_python_version_tuple(stats.system.python_version) < (3, 12):
                                 raise RuntimeError(
@@ -228,24 +233,36 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
             if result is None:
                 raise RuntimeError(
                     f"Timed out after {cfg.startup_timeout_s}s waiting for /system_stats ({last_error})\n"
-                    f"{_container_logs(container, cfg.command_timeout_s)}"
+                    f"{_container_logs(container_name, cfg.command_timeout_s)}"
                 )
         except Exception as exc:
             primary_error = exc
         finally:
-            rm_proc = _run(
-                ["docker", "rm", "-f", container],
-                check=False,
-                timeout=cfg.command_timeout_s,
-            )
-            if rm_proc.returncode != 0:
-                cleanup_msg = (
-                    f"Container cleanup failed (rc={rm_proc.returncode}): "
-                    f"stdout={rm_proc.stdout!r} stderr={rm_proc.stderr!r}"
-                )
-                if primary_error is None:
-                    raise RuntimeError(cleanup_msg)
-                primary_error = RuntimeError(f"{primary_error}\n{cleanup_msg}")
+            if launched:
+                try:
+                    rm_proc = _run(
+                        ["docker", "rm", "-f", container_name],
+                        check=False,
+                        timeout=cfg.command_timeout_s,
+                    )
+                    if rm_proc.returncode != 0:
+                        # Ignore "No such container" only when launch itself failed before container creation.
+                        not_found = "no such container" in rm_proc.stderr.lower()
+                        if not (primary_error is not None and not_found):
+                            cleanup_msg = (
+                                f"Container cleanup failed (rc={rm_proc.returncode}): "
+                                f"stdout={rm_proc.stdout!r} stderr={rm_proc.stderr!r}"
+                            )
+                            if primary_error is None:
+                                primary_error = RuntimeError(cleanup_msg)
+                            else:
+                                primary_error = RuntimeError(f"{primary_error}\n{cleanup_msg}")
+                except Exception as cleanup_exc:
+                    cleanup_msg = f"Container cleanup raised {type(cleanup_exc).__name__}: {cleanup_exc}"
+                    if primary_error is None:
+                        primary_error = RuntimeError(cleanup_msg)
+                    else:
+                        primary_error = RuntimeError(f"{primary_error}\n{cleanup_msg}")
 
         if primary_error is not None:
             raise primary_error

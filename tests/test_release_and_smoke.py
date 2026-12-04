@@ -30,7 +30,8 @@ smoke = _load_script("verify_image_smoke", "scripts/verify_image_smoke.py")
 
 def test_parse_semver_tag_accepts_strict_v_xyz_and_rejects_others() -> None:
     assert release_verify.parse_semver_tag("v1.4.0") == (1, 4, 0)
-    for bad in ("1.4.0", "v1.4", "v1.4.0-rc.1", "latest", "v1.4.0;id"):
+    assert release_verify.parse_semver_tag("v0.4.0") == (0, 4, 0)
+    for bad in ("1.4.0", "v1.4", "v1.4.0-rc.1", "latest", "v1.4.0;id", "v01.4.0", "v1.04.0", "v1.4.00"):
         with pytest.raises(ValueError):
             release_verify.parse_semver_tag(bad)
 
@@ -53,6 +54,8 @@ def test_is_strictly_latest_semver_prevents_backport_or_ancestor_rollback() -> N
     head = "a" * 40
     older = "b" * 40
     assert release_verify.is_strictly_latest_semver("v1.4.0", ["v1.2.3", "v1.3.0", "v1.4.0"], head, head) is True
+    # Leading-zero non-canonical tag v099.0.0 must be ignored when ranking valid SemVer tags
+    assert release_verify.is_strictly_latest_semver("v2.0.0", ["v099.0.0", "v1.4.0", "v2.0.0"], head, head) is True
     # Older tag version must NOT claim latest even on main HEAD
     assert release_verify.is_strictly_latest_semver("v1.2.4", ["v1.2.3", "v1.3.0", "v1.2.4"], head, head) is False
     # Older ancestor commit must NOT claim latest even with higher version
@@ -230,3 +233,25 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
     assert "Mounted custom node route failed: status=404" in msg
     assert "IMPORT_TRACEBACK_SENTINEL" in msg
     assert "Container cleanup failed" in msg
+
+
+def test_smoke_cleanup_timeout_preserves_primary_error_and_launch_timeout_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    removed: list[str] = []
+
+    def fake_run_launch_timeout(cmd: list[str], *, check: bool = True, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["docker", "run"]:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if cmd[:2] == ["docker", "rm"]:
+            removed.append(cmd[-1])
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(smoke, "_run", fake_run_launch_timeout)
+    cfg = smoke.SmokeSettings(startup_timeout_s=5.0, poll_interval_s=0.01)
+    with pytest.raises(RuntimeError) as excinfo:
+        smoke.verify_cpu_http_startup("local:candidate", cfg)
+    assert len(removed) == 1 and removed[0].startswith("comfyui-smoke-")
+    assert "timed out" in str(excinfo.value).lower()
+    assert "Container cleanup raised TimeoutExpired" in str(excinfo.value)

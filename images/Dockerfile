@@ -6,6 +6,7 @@ ARG COMFYUI_COMMIT=b0d9708974f50fce7d2448ac84e9260c87f7ade3
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_PREFER_BINARY=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
     ROOT=/stable-diffusion
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

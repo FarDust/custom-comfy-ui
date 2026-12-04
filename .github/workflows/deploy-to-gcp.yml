@@ -139,8 +139,8 @@ jobs:
         push: false
         load: true
         tags: ${{ steps.image-name.outputs.local_tag }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        cache-from: type=gha,scope=${{ steps.image-name.outputs.name }}
+        cache-to: type=gha,scope=${{ steps.image-name.outputs.name }},mode=max
         platforms: linux/amd64
 
     - name: Set up uv for candidate smoke verification
@@ -198,7 +198,6 @@ jobs:
       version: ${{ needs.determine-version.outputs.version }}
       tag: ${{ needs.determine-version.outputs.tag }}
       checkout_ref: ${{ github.sha }}
-      publish_floating_tags: false
     secrets:
       WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
       GCP_SA_EMAIL: ${{ secrets.GCP_SA_EMAIL }}

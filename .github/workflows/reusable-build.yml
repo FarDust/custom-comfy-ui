@@ -1,5 +1,5 @@
 name: Reusable Docker Publish
-# Build, smoke-verify, check immutability, and push Docker images with OCI digest verification.
+# Build once, smoke-verify, check immutability with verified commit resume, and push the exact verified image.
 # As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 
 on:
@@ -18,10 +18,6 @@ on:
         required: false
         type: string
         default: ''
-      publish_floating_tags:
-        required: false
-        type: boolean
-        default: false
       registry:
         required: false
         type: string
@@ -106,7 +102,7 @@ jobs:
         fi
         echo "name=$dir_name" >> "$GITHUB_OUTPUT"
 
-    - name: Generate tags
+    - name: Generate immutable version tags
       id: tags
       shell: bash
       env:
@@ -115,7 +111,6 @@ jobs:
         IMAGE_NAME: ${{ steps.image-name.outputs.name }}
         RAW_VERSION: ${{ inputs.version }}
         RAW_TAG: ${{ inputs.tag }}
-        PUBLISH_FLOATING: ${{ inputs.publish_floating_tags }}
       run: |
         set -euo pipefail
         base_name="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}"
@@ -130,19 +125,7 @@ jobs:
         version="$(sanitize_tag "$RAW_VERSION")"
         tag="$(sanitize_tag "$RAW_TAG")"
 
-        tags=()
-        tags+=("$base_name:$version")
-
-        if [ "$PUBLISH_FLOATING" = "true" ]; then
-          tags+=("$base_name:latest")
-          if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            major="${BASH_REMATCH[1]}"
-            minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            tags+=("$base_name:$major")
-            tags+=("$base_name:$minor")
-          fi
-        fi
-
+        tags=("$base_name:$version")
         if [ "$tag" != "$version" ]; then
           tags+=("$base_name:$tag")
         fi
@@ -164,8 +147,10 @@ jobs:
         push: false
         load: true
         tags: ${{ steps.tags.outputs.local_tag }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        labels: |
+          org.opencontainers.image.revision=${{ steps.checkout-id.outputs.commit_sha }}
+        cache-from: type=gha,scope=${{ steps.image-name.outputs.name }}
+        cache-to: type=gha,scope=${{ steps.image-name.outputs.name }},mode=max
         platforms: linux/amd64
 
     - name: Set up uv for candidate smoke verification
@@ -197,58 +182,93 @@ jobs:
         set -euo pipefail
         gcloud auth configure-docker "$REGISTRY" --quiet
 
-    - name: Fail closed if immutable release tags already exist
+    - name: Push smoke-verified immutable image or resume verified commit digest
+      id: build
       shell: bash
       env:
         BASE_NAME: ${{ steps.tags.outputs.base_name }}
         VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
         RELEASE_TAG: ${{ steps.tags.outputs.release_tag }}
+        LOCAL_TAG: ${{ steps.tags.outputs.local_tag }}
+        COMMIT_SHA: ${{ steps.checkout-id.outputs.commit_sha }}
       run: |
         set -euo pipefail
+
         err_file="$(mktemp)"
         trap 'rm -f "$err_file"' EXIT
-        if existing_raw="$(gcloud artifacts docker tags list "${BASE_NAME}" --format="value(tag)" 2>"$err_file")"; then
-          existing_tags="$(printf '%s\n' "$existing_raw" | sed 's#.*/##')"
+        if existing_json="$(gcloud artifacts docker tags list "${BASE_NAME}" --format="json(tag,version)" 2>"$err_file")"; then
+          :
         elif grep -qi "NOT_FOUND" "$err_file"; then
-          existing_tags=""
+          existing_json="[]"
         else
           cat "$err_file" >&2
           echo "::error::Failed to query existing tags for ${BASE_NAME}; refusing to push."
           exit 1
         fi
-        for immutable_tag in "${VERSION_TAG}" "${RELEASE_TAG}"; do
-          if [ -n "$immutable_tag" ] && printf '%s\n' "$existing_tags" | grep -Fxq "$immutable_tag"; then
-            echo "::error::Immutable tag '${immutable_tag}' already exists for ${BASE_NAME}; refusing to overwrite."
+
+        lookup_existing_digest () {
+          local target="$1"
+          printf '%s' "$existing_json" | jq -r --arg t "$target" '
+            .[] | select((.tag | split("/") | last) == $t) | (.version | split("/") | last)
+          ' | head -n 1
+        }
+
+        verify_existing_commit () {
+          local existing_digest="$1"
+          if [[ ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Existing tag digest '${existing_digest}' is not a valid sha256 digest." >&2
             exit 1
+          fi
+          docker pull "${BASE_NAME}@${existing_digest}" >/dev/null
+          local rev
+          rev="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${BASE_NAME}@${existing_digest}")"
+          if [ "$rev" != "$COMMIT_SHA" ]; then
+            echo "::error::Existing immutable tag at ${existing_digest} has revision '${rev}', expected '${COMMIT_SHA}'; refusing to overwrite." >&2
+            exit 1
+          fi
+        }
+
+        target_tags=("${VERSION_TAG}")
+        if [ -n "${RELEASE_TAG}" ] && [ "${RELEASE_TAG}" != "${VERSION_TAG}" ]; then
+          target_tags+=("${RELEASE_TAG}")
+        fi
+
+        resolved_digest=""
+        for t in "${target_tags[@]}"; do
+          existing_digest="$(lookup_existing_digest "$t")"
+          if [ -n "$existing_digest" ]; then
+            verify_existing_commit "$existing_digest"
+            if [ -n "$resolved_digest" ] && [ "$resolved_digest" != "$existing_digest" ]; then
+              echo "::error::Conflicting existing digests for immutable tags on ${BASE_NAME}: ${resolved_digest} vs ${existing_digest}." >&2
+              exit 1
+            fi
+            resolved_digest="$existing_digest"
           fi
         done
 
-    - name: Build and push Docker image
-      id: build
-      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
-      with:
-        context: .
-        file: ${{ inputs.dockerfile }}
-        push: true
-        tags: ${{ steps.tags.outputs.tags }}
-        cache-from: |
-          type=gha
-          type=registry,ref=${{ inputs.registry }}/${{ inputs.repository }}/${{ steps.image-name.outputs.name }}:cache
-        cache-to: |
-          type=gha,mode=max
-          type=registry,ref=${{ inputs.registry }}/${{ inputs.repository }}/${{ steps.image-name.outputs.name }}:cache,mode=max
-        platforms: linux/amd64
+        if [ -n "$resolved_digest" ]; then
+          # Resume partial release cleanly: ensure all target immutable tags point to the verified digest.
+          for t in "${target_tags[@]}"; do
+            existing_digest="$(lookup_existing_digest "$t")"
+            if [ -z "$existing_digest" ]; then
+              gcloud artifacts docker tags add "${BASE_NAME}@${resolved_digest}" "${BASE_NAME}:${t}" --quiet
+            fi
+          done
+          final_digest="$resolved_digest"
+        else
+          for t in "${target_tags[@]}"; do
+            docker tag "${LOCAL_TAG}" "${BASE_NAME}:${t}"
+            docker push "${BASE_NAME}:${t}"
+          done
+          final_digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${BASE_NAME}:${VERSION_TAG}" \
+            | awk -v prefix="${BASE_NAME}@" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }')"
+        fi
 
-    - name: Verify pushed image digest
-      shell: bash
-      env:
-        DIGEST: ${{ steps.build.outputs.digest }}
-      run: |
-        set -euo pipefail
-        if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-          echo "::error::Expected a valid sha256 OCI manifest digest after push, got '${DIGEST}'."
+        if [[ ! "$final_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "::error::Expected a valid sha256 OCI manifest digest after push, got '${final_digest}'."
           exit 1
         fi
+        echo "digest=${final_digest}" >> "$GITHUB_OUTPUT"
 
     - name: Output image info
       shell: bash

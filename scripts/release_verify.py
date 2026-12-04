@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 EXPECTED_AGENT_PRIMARY_FPR: Final = "1AF0DEB701E00FAAC58A16388BA5BDD9DF9E6EBD"
-SEMVER_TAG_RE: Final = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+SEMVER_TAG_RE: Final = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 DIGEST_RE: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
@@ -324,7 +324,8 @@ def verify_tag_cmd(
     if ancestor_check.returncode != 0:
         raise RuntimeError(f"Tagged commit {commit_sha} is not reachable from origin/main ({main_head}).")
 
-    signer_fpr = verify_tag_gpg_signer(repo_dir, tag, repo_dir / public_key if not public_key.is_absolute() else public_key, expected_fpr)
+    key_path = public_key if public_key.is_absolute() else (repo_dir / public_key).resolve()
+    signer_fpr = verify_tag_gpg_signer(repo_dir, tag, key_path, expected_fpr)
     verify_github_tag_and_release(
         repo=repo,
         tag=tag,
@@ -350,6 +351,55 @@ def verify_tag_cmd(
                 fh.write(f"{k}={v}\n")
     console.print(f"[green]Verified signed release tag {tag}:[/green] {result}")
     print(json.dumps(result))
+
+
+@app.command("check-promotion")
+def check_promotion_cmd(
+    tag: str = typer.Option(..., "--tag"),
+    commit_sha: str = typer.Option(..., "--commit-sha"),
+    tag_sha: str = typer.Option(..., "--tag-sha"),
+    repo_dir: Path = typer.Option(Path("."), "--repo-dir"),
+    github_output: Path | None = typer.Option(None, "--github-output"),
+) -> None:
+    """Re-verify remote tag identity and live latest eligibility immediately before promotion."""
+    parse_semver_tag(tag)
+    _run(
+        [
+            "git",
+            "fetch",
+            "--no-tags",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+            f"+refs/tags/{tag}:refs/tags/{tag}",
+        ],
+        cwd=repo_dir,
+    )
+    _run(["git", "fetch", "--tags", "origin"], cwd=repo_dir)
+
+    remote_line = _run(["git", "ls-remote", "origin", f"refs/tags/{tag}"], cwd=repo_dir).stdout.strip()
+    if not remote_line:
+        raise RuntimeError(f"Remote tag refs/tags/{tag} no longer exists on origin.")
+    remote_tag_sha = remote_line.split()[0]
+    if remote_tag_sha != tag_sha:
+        raise RuntimeError(
+            f"Remote tag refs/tags/{tag} moved from validated {tag_sha} to {remote_tag_sha}; refusing to publish."
+        )
+
+    resolved_commit = _run(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], cwd=repo_dir).stdout.strip()
+    if resolved_commit != commit_sha:
+        raise RuntimeError(
+            f"Tag {tag!r} now resolves to commit {resolved_commit}, expected {commit_sha}."
+        )
+
+    main_head = _run(["git", "rev-parse", "origin/main"], cwd=repo_dir).stdout.strip()
+    all_tags = _run(["git", "tag", "-l", "v*"], cwd=repo_dir).stdout.splitlines()
+    latest = is_strictly_latest_semver(tag, all_tags, commit_sha, main_head)
+    value = "true" if latest else "false"
+    if github_output is not None:
+        with github_output.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"is_latest={value}\n")
+    console.print(f"[green]Promotion check for {tag}:[/green] tag_sha={remote_tag_sha} is_latest={value}")
+    print(json.dumps({"tag": tag, "tag_sha": remote_tag_sha, "commit_sha": commit_sha, "is_latest": value}))
 
 
 @app.command("render-release-notes")
