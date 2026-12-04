@@ -181,14 +181,15 @@ def test_build_release_notes_verifies_commit_sha_count_and_digest(tmp_path: Path
 @pytest.mark.parametrize(
     ("native_failure", "logs_timeout", "primary_message", "log_message"),
     [
-        (False, False, "Mounted custom node route failed: status=404", "IMPORT_TRACEBACK_SENTINEL"),
-        (True, False, "LoadDA3Model was not registered", "IMPORT_TRACEBACK_SENTINEL"),
-        (True, True, "LoadDA3Model was not registered", "Container logs unavailable (TimeoutExpired)"),
+        (None, False, "Mounted custom node route failed: status=404", "IMPORT_TRACEBACK_SENTINEL"),
+        ("absent", False, "LoadDA3Model was not registered", "IMPORT_TRACEBACK_SENTINEL"),
+        ("absent", True, "LoadDA3Model was not registered", "Container logs unavailable (TimeoutExpired)"),
+        ("transport", True, "LoadDA3Model schema request failed (ReadTimeout)", "Container logs unavailable"),
     ],
 )
 def test_smoke_parsers_and_cleanup_error_propagation(
     monkeypatch: pytest.MonkeyPatch,
-    native_failure: bool,
+    native_failure: str | None,
     logs_timeout: bool,
     primary_message: str,
     log_message: str,
@@ -242,6 +243,8 @@ def test_smoke_parsers_and_cleanup_error_propagation(
             if native_failure and url.endswith("/smoke_custom_node/ping"):
                 return httpx.Response(200, json={"ok": True})
             if native_failure and url.endswith("/object_info/LoadDA3Model"):
+                if native_failure == "transport":
+                    raise httpx.ReadTimeout("fixture timeout")
                 return httpx.Response(200, json={})
             return httpx.Response(404, text="not found")
 
@@ -258,16 +261,34 @@ def test_smoke_parsers_and_cleanup_error_propagation(
     assert commands[-2:] == ["logs", "rm"]
 
 
-def test_native_node_contract_reports_actual_registered_schemas() -> None:
+@pytest.mark.parametrize(
+    ("changed_socket", "reported_type"),
+    [(None, None), ("mask", "IMAGE"), ("mask", None), ("inpaint_image", "MASK"), ("inpaint_image", None)],
+)
+def test_native_node_contract_reports_actual_registered_schemas(
+    changed_socket: str | None, reported_type: str | None
+) -> None:
     paths = []
 
     def serve_schema(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
         node_id = request.url.path.removeprefix("/object_info/")
         required = {key: ["FIXTURE"] for key in smoke.REQUIRED_NATIVE_NODE_INPUTS[node_id]}
-        return httpx.Response(200, json={node_id: {"name": node_id, "input": {"required": required}}})
+        inputs = {"required": required}
+        if node_id == "ZImageFunControlnet":
+            inputs["optional"] = {"image": ["IMAGE"], "inpaint_image": ["IMAGE"], "mask": ["MASK"]}
+            if changed_socket is not None:
+                if reported_type is None:
+                    del inputs["optional"][changed_socket]
+                else:
+                    inputs["optional"][changed_socket] = [reported_type]
+        return httpx.Response(200, json={node_id: {"name": node_id, "input": inputs}})
 
     with httpx.Client(transport=httpx.MockTransport(serve_schema)) as client:
+        if changed_socket is not None:
+            with pytest.raises(RuntimeError, match=f"requires optional socket {changed_socket} of type"):
+                smoke.verify_native_node_schemas(client, "http://example.test")
+            return
         result = smoke.verify_native_node_schemas(client, "http://example.test")
 
     assert {

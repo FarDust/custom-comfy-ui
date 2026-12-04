@@ -45,6 +45,7 @@ services:
       - "7860:7860"
     volumes:
       - comfyui_data:/data
+      - comfyui_models:/stable-diffusion/models
       - comfyui_output:/output
       - comfyui_cache:/root/.cache
     environment:
@@ -54,11 +55,18 @@ services:
 volumes:
   comfyui_data:
     driver: local
+  comfyui_models:
+    driver: local
   comfyui_output:
     driver: local
   comfyui_cache:
     driver: local
 ```
+
+Stage native workflow weights in the `comfyui_models` volume. Use
+`geometry_estimation/` for Depth Anything 3 and `diffusion_models/`,
+`text_encoders/`, `vae/`, and optionally `model_patches/` for Qwen Image 2.1.
+The existing `/data/models` mappings still support legacy layouts.
 
 ## 🔧 Configuration
 
@@ -107,4 +115,4 @@ nvidia-smi
 
 # Check volumes
 docker volume ls
-``` 
+```

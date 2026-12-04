@@ -168,9 +168,9 @@ The previous `v0.11.1` pin remains in the earlier immutable image releases for r
 
 The image keeps the mounted ComfyUI-Manager 3.39.2 dependencies and legacy
 addon path. Upstream's integrated Manager is a separate opt-in. Existing
-Mobile Link and user addons load from the existing mount. Keep native DA3
-weights in `models/geometry_estimation` and Qwen files in `models/diffusion_models`,
-`models/text_encoders`, `models/vae`, and optionally `models/model_patches`.
+Mobile Link and user addons load from the existing mount. Persist native weights
+in a volume mounted at `/stable-diffusion/models`. Put DA3 in `geometry_estimation/`
+and Qwen in `diffusion_models/`, `text_encoders/`, `vae/`, and optionally `model_patches/`.
 The image declares node support while leaving weight choice, licensing, storage,
 and GPU admission to the consuming installation.
 
@@ -191,6 +191,8 @@ and GPU admission to the consuming installation.
   `load: true`) and `scripts/verify_image_smoke.py` for both Dockerfiles.
 - CPU smoke checks the actual `/object_info/{node_id}` schemas for the native
   DA3 and Qwen Image 2.1 workflow nodes alongside the mounted dependency route.
+  Apply Fun ControlNet is registered under the upstream ID `ZImageFunControlnet`.
+  Its optional `image`, `inpaint_image` and `mask` socket types are verified.
   Unit tests cover absent registrations, HTTP failures and invalid contracts.
   A deployment rehearsal checks the real Manager and Mobile Link addons in a
   disposable container before exposure to persistent mounts or user traffic.

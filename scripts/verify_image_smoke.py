@@ -45,6 +45,8 @@ EXPECTED_TORCHAUDIO_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_CUDA: Final = "12.8"
 EXPECTED_UV_VERSION: Final = "0.12.5"
 CONTAINER_DEFAULT_PORT: Final = 7860
+FUN_CONTROL_NODE_ID: Final = "ZImageFunControlnet"
+FUN_CONTROL_INPUT_TYPES: Final = {"image": "IMAGE", "inpaint_image": "IMAGE", "mask": "MASK"}
 REQUIRED_NATIVE_NODE_INPUTS: Final = {
     "LoadDA3Model": ("model_name", "weight_dtype"),
     "DA3Inference": ("da3_model", "image", "resolution"),
@@ -54,7 +56,7 @@ REQUIRED_NATIVE_NODE_INPUTS: Final = {
     "TextGenerateV2": ("clip", "prompt", "max_length"),
     "SaveImageAdvanced": ("images", "filename_prefix", "format"),
     "ModelPatchLoader": ("name",),
-    "ZImageFunControlnet": ("model", "model_patch", "vae", "strength"),
+    FUN_CONTROL_NODE_ID: ("model", "model_patch", "vae", "strength"),
 }
 
 SMOKE_NODE_SOURCE: Final = """\
@@ -94,6 +96,7 @@ class SystemStats(BaseModel):
 
 class NativeNodeInputs(BaseModel):
     required: dict[str, object]
+    optional: dict[str, list[object]] = Field(default_factory=dict)
 
 
 class NativeNodeInfo(BaseModel):
@@ -171,7 +174,10 @@ def _container_logs(container: str, timeout: float) -> str:
 def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]:
     """Confirm the live API has the core schemas used by both native workflows."""
     for node_id, required_inputs in REQUIRED_NATIVE_NODE_INPUTS.items():
-        response = client.get(f"{base_url}/object_info/{node_id}")
+        try:
+            response = client.get(f"{base_url}/object_info/{node_id}")
+        except httpx.RequestError as error:
+            raise RuntimeError(f"Node {node_id} schema request failed ({type(error).__name__}): {error}") from error
         if response.status_code != 200:
             raise RuntimeError(f"Node {node_id} schema returned HTTP {response.status_code}")
         try:
@@ -187,6 +193,11 @@ def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]
         missing_inputs = sorted(set(required_inputs) - schema.input.required.keys())
         if schema.name != node_id or missing_inputs:
             raise RuntimeError(f"Node {node_id} schema name or required inputs mismatch: {missing_inputs}")
+        if node_id == FUN_CONTROL_NODE_ID:
+            for socket, expected_type in FUN_CONTROL_INPUT_TYPES.items():
+                socket_schema = schema.input.optional.get(socket)
+                if not socket_schema or socket_schema[0] != expected_type:
+                    raise RuntimeError(f"Node {node_id} requires optional socket {socket} of type {expected_type}")
     return list(REQUIRED_NATIVE_NODE_INPUTS)
 
 
