@@ -17,6 +17,14 @@ on:
         required: false
         type: boolean
         default: true
+      allow_overwrite:
+        required: false
+        type: boolean
+        default: false
+      publish_floating_tags:
+        required: false
+        type: boolean
+        default: false
       registry:
         required: false
         type: string
@@ -36,7 +44,7 @@ permissions:
 
 concurrency:
   group: reusable-build-${{ github.ref }}-${{ inputs.dockerfile }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !inputs.push }}
 
 jobs:
   build-and-push:
@@ -101,6 +109,7 @@ jobs:
       id: tags
       shell: bash
       run: |
+        set -euo pipefail
         base_name="${{ inputs.registry }}/${{ inputs.repository }}/${{ steps.image-name.outputs.name }}"
 
         sanitize_tag () {
@@ -115,23 +124,50 @@ jobs:
 
         tags=()
         tags+=("$base_name:$version")
-        tags+=("$base_name:latest")
 
-        if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-          tags+=("$base_name:$major")
-          tags+=("$base_name:$minor")
+        if [ "${{ inputs.publish_floating_tags }}" = "true" ]; then
+          tags+=("$base_name:latest")
+          if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            tags+=("$base_name:$major")
+            tags+=("$base_name:$minor")
+          fi
         fi
 
-        tags+=("$base_name:$tag")
+        if [ "$tag" != "$version" ]; then
+          tags+=("$base_name:$tag")
+        fi
 
         tags_str=$(IFS=','; echo "${tags[*]}")
-        echo "tags=$tags_str" >> "$GITHUB_OUTPUT"
-        echo "local_tag=local-validate-${{ steps.image-name.outputs.name }}:candidate" >> "$GITHUB_OUTPUT"
+        {
+          echo "tags=$tags_str"
+          echo "base_name=$base_name"
+          echo "version_tag=$version"
+          echo "release_tag=$tag"
+          echo "local_tag=local-validate-${{ steps.image-name.outputs.name }}:candidate"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Fail closed if immutable release tags already exist
+      if: ${{ inputs.push && !inputs.allow_overwrite }}
+      shell: bash
+      env:
+        BASE_NAME: ${{ steps.tags.outputs.base_name }}
+        VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        RELEASE_TAG: ${{ steps.tags.outputs.release_tag }}
+      run: |
+        set -euo pipefail
+        existing_tags="$(gcloud artifacts docker tags list "${BASE_NAME}" --format="value(tag)" | sed 's#.*/##')"
+        for immutable_tag in "${VERSION_TAG}" "${RELEASE_TAG}"; do
+          if [ -n "$immutable_tag" ] && printf '%s\n' "$existing_tags" | grep -Fxq "$immutable_tag"; then
+            echo "::error::Immutable tag '${immutable_tag}' already exists for ${BASE_NAME}; refusing to overwrite."
+            exit 1
+          fi
+        done
 
     - name: Build and push Docker image
       if: ${{ inputs.push }}
+      id: build
       uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
       with:
         context: .
@@ -145,6 +181,18 @@ jobs:
           type=gha,mode=max
           type=registry,ref=${{ inputs.registry }}/${{ inputs.repository }}/${{ steps.image-name.outputs.name }}:cache,mode=max
         platforms: linux/amd64
+
+    - name: Verify pushed image digest
+      if: ${{ inputs.push }}
+      shell: bash
+      env:
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "::error::Expected a valid sha256 OCI manifest digest after push, got '${DIGEST}'."
+          exit 1
+        fi
 
     - name: Build candidate Docker image without pushing
       if: ${{ !inputs.push }}
@@ -178,6 +226,7 @@ jobs:
         echo "Image: ${{ steps.image-name.outputs.name }}"
         echo "Push enabled: ${{ inputs.push }}"
         echo "Version: ${{ inputs.version }}"
+        echo "Digest: ${{ steps.build.outputs.digest }}"
         echo "Tags: ${{ inputs.push && steps.tags.outputs.tags || steps.tags.outputs.local_tag }}"
 
     - name: Compute safe metadata name
@@ -193,23 +242,55 @@ jobs:
 
     - name: Save build metadata
       shell: bash
+      env:
+        IMAGE_NAME: ${{ steps.image-name.outputs.name }}
+        VERSION: ${{ inputs.version }}
+        TAG: ${{ inputs.tag }}
+        PUSH_ENABLED: ${{ inputs.push }}
+        REGISTRY: ${{ inputs.registry }}
+        REPOSITORY: ${{ inputs.repository }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+        ALL_TAGS: ${{ inputs.push && steps.tags.outputs.tags || steps.tags.outputs.local_tag }}
+        COMMIT_SHA: ${{ github.sha }}
+        BRANCH: ${{ github.ref_name }}
+        SAFE_VERSION: ${{ steps.meta.outputs.safe_version }}
       run: |
-        file="build-metadata-${{ steps.image-name.outputs.name }}-${{ steps.meta.outputs.safe_version }}.json"
-        cat > "$file" << EOF
-        {
-          "image_name": "${{ steps.image-name.outputs.name }}",
-          "version": "${{ inputs.version }}",
-          "tag": "${{ inputs.tag }}",
-          "push": ${{ inputs.push }},
-          "registry": "${{ inputs.registry }}",
-          "repository": "${{ inputs.repository }}",
-          "full_image": "${{ inputs.registry }}/${{ inputs.repository }}/${{ steps.image-name.outputs.name }}:${{ inputs.version }}",
-          "all_tags": "${{ inputs.push && steps.tags.outputs.tags || steps.tags.outputs.local_tag }}",
-          "build_time": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-          "commit_sha": "${{ github.sha }}",
-          "branch": "${{ github.ref_name }}"
-        }
-        EOF
+        set -euo pipefail
+        file="build-metadata-${IMAGE_NAME}-${SAFE_VERSION}.json"
+        full_image="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}:${VERSION}"
+        full_image_by_digest=""
+        if [ -n "${DIGEST}" ]; then
+          full_image_by_digest="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}@${DIGEST}"
+        fi
+        jq -n \
+          --arg image_name "$IMAGE_NAME" \
+          --arg version "$VERSION" \
+          --arg tag "$TAG" \
+          --argjson push "$PUSH_ENABLED" \
+          --arg registry "$REGISTRY" \
+          --arg repository "$REPOSITORY" \
+          --arg digest "$DIGEST" \
+          --arg full_image "$full_image" \
+          --arg full_image_by_digest "$full_image_by_digest" \
+          --arg all_tags "$ALL_TAGS" \
+          --arg build_time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          --arg commit_sha "$COMMIT_SHA" \
+          --arg branch "$BRANCH" \
+          '{
+            image_name: $image_name,
+            version: $version,
+            tag: $tag,
+            push: $push,
+            registry: $registry,
+            repository: $repository,
+            digest: $digest,
+            full_image: $full_image,
+            full_image_by_digest: $full_image_by_digest,
+            all_tags: $all_tags,
+            build_time: $build_time,
+            commit_sha: $commit_sha,
+            branch: $branch
+          }' > "$file"
 
     - name: Upload build metadata
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

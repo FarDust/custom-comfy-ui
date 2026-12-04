@@ -69,24 +69,59 @@ def test_ci_separates_pr_build_validation_from_authenticated_push() -> None:
     assert "contract-tests" in build_job["needs"]
     assert deploy["concurrency"]["cancel-in-progress"] is True
 
-    # Reusable workflow defaults push=true for existing release callers, but allows push=false without WIF.
+    # Reusable workflow defaults push=true and fails closed on immutable tag overwrite.
     wc = reusable[True]["workflow_call"]
     assert wc["inputs"]["push"]["default"] is True
+    assert wc["inputs"]["allow_overwrite"]["default"] is False
+    assert wc["inputs"]["publish_floating_tags"]["default"] is False
     assert wc["secrets"]["WIF_PROVIDER"]["required"] is False
     assert wc["secrets"]["GCP_SA_EMAIL"]["required"] is False
+    assert build_job["with"]["allow_overwrite"] is False
+    assert build_job["with"]["publish_floating_tags"] is False
 
     steps = {step["name"]: step for step in reusable["jobs"]["build-and-push"]["steps"]}
     assert steps["Google Auth"]["if"] == "${{ inputs.push }}"
     assert steps["Configure Docker for Artifact Registry"]["if"] == "${{ inputs.push }}"
+    assert steps["Fail closed if immutable release tags already exist"]["if"] == "${{ inputs.push && !inputs.allow_overwrite }}"
     assert steps["Build and push Docker image"]["if"] == "${{ inputs.push }}"
+    assert steps["Build and push Docker image"]["id"] == "build"
+    assert steps["Verify pushed image digest"]["if"] == "${{ inputs.push }}"
     assert steps["Build candidate Docker image without pushing"]["if"] == "${{ !inputs.push }}"
     assert steps["Verify candidate image runtime and CPU HTTP startup"]["if"] == "${{ !inputs.push }}"
     assert steps["Verify publish credentials when push is enabled"]["if"] == "${{ inputs.push }}"
 
 
+def test_release_workflow_requires_signed_annotated_semver_tag_and_preserves_immutability() -> None:
+    rel = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "semantic-release.yml").read_text(encoding="utf-8"))
+    push_on = rel[True]["push"]
+    assert "branches" not in push_on, "main pushes must not auto-create unsigned tags or overwrite existing tags"
+    assert push_on["tags"] == ["v[0-9]+.[0-9]+.[0-9]+"]
+    assert rel["concurrency"]["cancel-in-progress"] is False
+
+    validate_steps = rel["jobs"]["validate-release-tag"]["steps"]
+    verify_run = next(s["run"] for s in validate_steps if s["name"] == "Verify signed annotated SemVer tag on main")
+    assert 'git cat-file -t "refs/tags/${TAG}"' in verify_run
+    assert "-----BEGIN PGP SIGNATURE-----" in verify_run
+    assert 'git merge-base --is-ancestor "$commit_sha" origin/main' in verify_run
+    assert ".verification.verified" in verify_run
+    assert 'releases/tags/${TAG}' in verify_run
+
+    build_job = rel["jobs"]["build-images"]
+    assert build_job["with"]["push"] is True
+    assert build_job["with"]["allow_overwrite"] is False
+    assert build_job["with"]["publish_floating_tags"] is True
+    assert set(build_job["needs"]) == {"validate-release-tag", "contract-tests", "discover-dockerfiles"}
+
+    publish_steps = rel["jobs"]["publish-github-release"]["steps"]
+    pub_run = next(s["run"] for s in publish_steps if s["name"] == "Publish GitHub Release with verified image digests")
+    assert "--verify-tag" in pub_run
+    assert "full_image_by_digest" in pub_run
+    assert "EXPECTED_IMAGE_COUNT" in pub_run
+
+
 def test_workflow_actions_in_modified_workflows_are_sha_pinned() -> None:
     sha_pattern = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-    for name in ("deploy-to-gcp.yml", "reusable-build.yml"):
+    for name in ("deploy-to-gcp.yml", "reusable-build.yml", "semantic-release.yml"):
         wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
         for job in wf["jobs"].values():
             for step in job.get("steps", []):

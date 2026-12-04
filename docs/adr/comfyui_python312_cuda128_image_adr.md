@@ -60,6 +60,25 @@ Two operational requirements drove this upgrade:
      directory.
    - Pin all GitHub Actions in the modified workflows to full commit SHAs and
      add `concurrency` and `timeout-minutes`.
+7. **Publish versioned releases exclusively from signed annotated SemVer tags**
+   in `.github/workflows/semantic-release.yml` and `.github/workflows/reusable-build.yml`:
+   - The previous `semantic-release` workflow on `push` to `main` created
+     unsigned lightweight tags, failed pushing `refs/notes/semantic-release`,
+     and overwrote the previous release tag (`1.3.0`, `1.3`, `1`, `latest`) on
+     non-release commits.
+   - `.github/workflows/semantic-release.yml` now triggers only on pushed
+     SemVer tags (`vX.Y.Z`), fails closed unless the tag is an annotated
+     PGP-signed tag verified by GitHub API (`verification.verified == true`,
+     `verification.reason == "valid"`), points to a commit reachable from
+     `origin/main`, and has no existing GitHub Release.
+   - `reusable-build.yml` checks existing Artifact Registry tags before push
+     (`allow_overwrite: false`) so immutable version tags cannot be
+     overwritten, restricts floating tags (`latest`, major, minor) to explicit
+     release callers (`publish_floating_tags: true`), validates and records the
+     pushed `sha256` OCI manifest digest in build metadata, and
+     `publish-github-release` publishes the GitHub Release via
+     `gh release create --verify-tag` with immutable `@sha256:...` digests for
+     every built image.
 
 ## Alternatives
 
@@ -94,8 +113,9 @@ Two operational requirements drove this upgrade:
 ## Verification
 
 - `tests/test_image_contract.py` verifies both Dockerfiles, `constraints-cu128.txt`,
-  `config/extra_model_paths.yaml`, workflow build-only separation, SHA-pinned
-  actions, and smoke script syntax.
+  `config/extra_model_paths.yaml`, workflow build-only separation, signed-tag
+  release gates, immutable tag overwrite prevention, digest recording,
+  SHA-pinned actions across all three workflows, and smoke script syntax.
 - `tools/inpaint-run/tests` continues to run in `contract-tests`.
 - Pull-request CI executes `docker/build-push-action` (`push: false`,
   `load: true`) for both Dockerfiles followed by

@@ -13,6 +13,7 @@ on:
       - 'tools/**'
       - '.github/workflows/deploy-to-gcp.yml'
       - '.github/workflows/reusable-build.yml'
+      - '.github/workflows/semantic-release.yml'
   pull_request:
     branches: [ main, master, develop, staging ]
     paths:
@@ -24,6 +25,7 @@ on:
       - 'docs/**'
       - '.github/workflows/deploy-to-gcp.yml'
       - '.github/workflows/reusable-build.yml'
+      - '.github/workflows/semantic-release.yml'
 
 env:
   REGISTRY: us-central1-docker.pkg.dev
@@ -113,6 +115,8 @@ jobs:
       version: ${{ needs.determine-version.outputs.version }}
       tag: ${{ needs.determine-version.outputs.tag }}
       push: ${{ github.event_name != 'pull_request' }}
+      allow_overwrite: false
+      publish_floating_tags: false
     secrets:
       WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
       GCP_SA_EMAIL: ${{ secrets.GCP_SA_EMAIL }}
