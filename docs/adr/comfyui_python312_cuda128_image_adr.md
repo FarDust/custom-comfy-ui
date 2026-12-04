@@ -80,8 +80,8 @@ Three operational requirements drove this upgrade:
    - `.dockerignore` and `.gitignore` exclude `gha-creds-*.json` and non-image
      directories so Google Auth files cannot enter Docker build contexts.
    - Non-PR branch pushes (`develop`, `staging`, `release/*`) call
-     `reusable-build.yml` with `publish_floating_tags: false` and explicit
-     `checkout_ref: ${{ github.sha }}`.
+     `reusable-build.yml` with explicit `checkout_ref: ${{ github.sha }}` and
+     publish only immutable timestamped branch tags (no floating aliases).
 8. **Publish versioned releases exclusively from agent-signed annotated SemVer tags**
    in `.github/workflows/semantic-release.yml`, `.github/workflows/reusable-build.yml`,
    and `scripts/release_verify.py`:
@@ -108,7 +108,12 @@ Three operational requirements drove this upgrade:
      metadata.
    - `scripts/release_verify.py render-release-notes` verifies exact artifact
      count, matching `commit_sha`/`version`/`tag`, and valid `sha256:` digests
-     before `gh release create --verify-tag`.
+     before `publish-github-release` creates the GitHub Release via
+     `gh release create --verify-tag` (decoupled from floating alias updates).
+   - A separate serialized `promote-floating-aliases` job updates `:latest`,
+     `:major`, and `:minor` via `docker buildx imagetools create` using the
+     existing Docker OCI writer credentials (requiring no `artifactregistry.tags.delete`
+     IAM expansion).
    - All GitHub Actions in modified workflows are pinned to 40-char commit SHAs
      and pass inputs/outputs via `env:` maps to prevent shell injection.
 
