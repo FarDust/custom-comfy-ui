@@ -40,8 +40,8 @@ Three operational requirements drove this upgrade:
 3. **Digest-pin `uv` (`ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1`)**
    and install Python dependencies using `--break-system-packages` for Ubuntu
    24.04 PEP 668 compatibility.
-4. **Pin ComfyUI `v0.11.1` exact commit**
-   `b0d9708974f50fce7d2448ac84e9260c87f7ade3` and verify `git rev-parse HEAD`
+4. **Pin ComfyUI `v0.47.0` exact commit**
+   `4ff9e8438fef74e5953a852e9ce22b738f0c837a` and verify `git rev-parse HEAD`
    during the image build.
 5. **Constrain the CUDA 12.8 wheel family** via `config/constraints-cu128.txt`
    (`torch==2.10.0+cu128`, `torchvision==0.25.0+cu128`,
@@ -144,7 +144,8 @@ Three operational requirements drove this upgrade:
 ## Consequences
 
 - Both Dockerfiles produce Python 3.12 + PyTorch 2.10.0+cu128 + ComfyUI
-  `v0.11.1` images with verified build-time and CPU HTTP runtime checks.
+  `v0.47.0` images with build-time and CPU HTTP runtime checks. The
+  Python, CUDA and entrypoint contracts carry forward from `v0.11.1`.
 - Pull requests (including Dependabot and forks) validate both Dockerfiles
   without OIDC permissions or GCP credentials.
 - Merging to `main` no longer auto-publishes unsigned tags or updates
@@ -155,6 +156,23 @@ Three operational requirements drove this upgrade:
   with immutable `@sha256:...` digests in GitHub Releases.
 - GPU inference and real model execution remain outside CI and must be verified
   separately during controlled service rollout.
+
+The native model upgrade uses the [published immutable v0.47.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.47.0).
+Depth Anything 3 arrived in [v0.25.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.25.0),
+Qwen Image 2.1 in [v0.37.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.37.0),
+and Qwen's RGBA and Fun ControlNet support in [v0.38.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.38.0).
+Pinning a published release keeps the core Python modules, node schemas and
+workflow template dependencies together. Installing replacement custom nodes on
+the earlier runtime would require reconciling those same core interfaces separately.
+The previous `v0.11.1` pin remains in the earlier immutable image releases for rollback.
+
+The image keeps the mounted ComfyUI-Manager 3.39.2 dependencies and legacy
+addon path. Upstream's integrated Manager is a separate opt-in. Existing
+Mobile Link and user addons load from the existing mount. Keep native DA3
+weights in `models/geometry_estimation` and Qwen files in `models/diffusion_models`,
+`models/text_encoders`, `models/vae`, and optionally `models/model_patches`.
+The image declares node support while leaving weight choice, licensing, storage,
+and GPU admission to the consuming installation.
 
 ## Verification
 
@@ -171,3 +189,8 @@ Three operational requirements drove this upgrade:
 - `tools/inpaint-run/tests` continues to run in `contract-tests`.
 - Pull-request and release CI execute `docker/build-push-action` (`push: false`,
   `load: true`) and `scripts/verify_image_smoke.py` for both Dockerfiles.
+- CPU smoke checks the actual `/object_info/{node_id}` schemas for the native
+  DA3 and Qwen Image 2.1 workflow nodes alongside the mounted dependency route.
+  Unit tests cover absent registrations, HTTP failures and invalid contracts.
+  A deployment rehearsal checks the real Manager and Mobile Link addons in a
+  disposable container before exposure to persistent mounts or user traffic.

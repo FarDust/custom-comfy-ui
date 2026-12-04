@@ -217,7 +217,7 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
                         "system": {
                             "python_version": "3.12.3",
                             "pytorch_version": "2.10.0+cu128",
-                            "comfyui_version": "0.11.1",
+                            "comfyui_version": smoke.EXPECTED_COMFYUI_VERSION,
                         }
                     },
                 )
@@ -233,6 +233,41 @@ def test_smoke_parsers_and_cleanup_error_propagation(monkeypatch: pytest.MonkeyP
     assert "Mounted custom node route failed: status=404" in msg
     assert "IMPORT_TRACEBACK_SENTINEL" in msg
     assert "Container cleanup failed" in msg
+
+
+def test_native_node_contract_reports_actual_registered_schemas() -> None:
+    paths = []
+
+    def serve_schema(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        node_id = request.url.path.removeprefix("/object_info/")
+        required = {key: ["FIXTURE"] for key in smoke.REQUIRED_NATIVE_NODE_INPUTS[node_id]}
+        return httpx.Response(200, json={node_id: {"name": node_id, "input": {"required": required}}})
+
+    with httpx.Client(transport=httpx.MockTransport(serve_schema)) as client:
+        result = smoke.verify_native_node_schemas(client, "http://example.test")
+
+    assert {"LoadDA3Model", "DA3Inference", "DA3Render", "TextEncodeQwenImage21", "QwenImage21Cache"} <= set(result)
+    assert paths == [f"/object_info/{node_id}" for node_id in result]
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "message"),
+    [
+        (404, {}, "schema returned HTTP 404"),
+        (200, {}, "was not registered"),
+        (200, {"LoadDA3Model": {"name": "LoadDA3Model"}}, "schema is invalid"),
+        (
+            200,
+            {"LoadDA3Model": {"name": "LoadDA3Model", "input": {"required": {}}}},
+            "required inputs mismatch",
+        ),
+    ],
+)
+def test_native_node_contract_rejects_missing_or_invalid_schema(status, payload, message) -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, json=payload))
+    with httpx.Client(transport=transport) as client, pytest.raises(RuntimeError, match=message):
+        smoke.verify_native_node_schemas(client, "http://example.test")
 
 
 def test_smoke_cleanup_timeout_preserves_primary_error_and_launch_timeout_cleans_up(

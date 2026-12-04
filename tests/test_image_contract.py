@@ -22,7 +22,7 @@ EXPECTED_UV_IMAGE = (
     "ghcr.io/astral-sh/uv:0.12.5@"
     "sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1"
 )
-EXPECTED_COMFYUI_COMMIT = "b0d9708974f50fce7d2448ac84e9260c87f7ade3"
+EXPECTED_COMFYUI_COMMIT = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
@@ -31,7 +31,7 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert EXPECTED_BASE in text
     assert EXPECTED_UV_IMAGE in text
     assert f"ARG COMFYUI_COMMIT={EXPECTED_COMFYUI_COMMIT}" in text
-    assert "ARG COMFYUI_TAG=v0.11.1" in text
+    assert "ARG COMFYUI_TAG=v0.47.0" in text
     assert "git checkout master" not in text
     assert "libgl1-mesa-glx" not in text, "Ubuntu 24.04 base requires libgl1, not libgl1-mesa-glx"
     assert "libgl1" in text

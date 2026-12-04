@@ -1,8 +1,8 @@
 # Pinned Python 3.12 + PyTorch 2.10.0 CUDA 12.8 / cuDNN 9 base; as decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca
 
-ARG COMFYUI_TAG=v0.11.1
-ARG COMFYUI_COMMIT=b0d9708974f50fce7d2448ac84e9260c87f7ade3
+ARG COMFYUI_TAG=v0.47.0
+ARG COMFYUI_COMMIT=4ff9e8438fef74e5953a852e9ce22b738f0c837a
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_PREFER_BINARY=1 \
