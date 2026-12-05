@@ -68,6 +68,10 @@ jobs:
         uv sync --locked --dev
         uv run --locked pytest -q tests
 
+    - name: Run mounted Hayden download contract tests
+      working-directory: tools/hayden-bundle
+      run: uv run --locked pytest -q tests
+
   discover-dockerfiles:
     runs-on: ubuntu-latest
     timeout-minutes: 5

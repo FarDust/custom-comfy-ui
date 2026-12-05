@@ -41,6 +41,8 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert "COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/" in text
     assert '-r "${ROOT}/manager_requirements.txt"' in text
     assert "-r /tmp/requirements-mounted-manager.txt" in text
+    assert "markdownify==1.2.4" in text
+    assert "node registry-install comfyui-model-manager" not in text
     assert "COPY config/requirements-wan-video-wrapper.txt /tmp/" in text
     assert "-r /tmp/requirements-wan-video-wrapper.txt" in text
     assert "https://download.pytorch.org/whl/cu128" in text
@@ -98,11 +100,11 @@ def test_both_images_verify_the_cache_patch_after_upstream_revision(dockerfile: 
     assert text.index(origin_verify) > positions[-1]
 
 
-def test_cuda_dockerfile_preserves_system_comfy_cli_and_model_manager() -> None:
+def test_cuda_dockerfile_preserves_system_comfy_cli() -> None:
     text = (REPO_ROOT / "images" / "comfyui-cuda12.8-cudnn9-runtime" / "Dockerfile").read_text(encoding="utf-8")
     assert "uv pip install --system --break-system-packages" in text
     assert "comfy-cli" in text
-    assert "comfy --skip-prompt node registry-install comfyui-model-manager" in text
+    assert "comfy --skip-prompt tracking disable" in text
 
 
 def test_constraints_pin_official_cu128_wheel_family_and_uv() -> None:
