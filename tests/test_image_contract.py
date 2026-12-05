@@ -49,6 +49,33 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert "torchaudio.__version__ == '2.10.0+cu128'" in text
 
 
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
+def test_both_images_verify_the_cache_patch_after_upstream_revision(dockerfile: Path) -> None:
+    text = dockerfile.read_text(encoding="utf-8")
+    steps = (
+        'test "$(git -C "${ROOT}" rev-parse HEAD)" = "${COMFYUI_COMMIT}"',
+        "sha256sum -c /tmp/comfy-cache-patch/before.sha256",
+        "git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch",
+        "git apply /tmp/comfy-cache-patch/cache-signature-fragments.patch",
+        "sha256sum -c /tmp/comfy-cache-patch/after.sha256",
+        'PYTHONPATH="${ROOT}" python /tmp/verify_cache_signature.py --cpu',
+    )
+    positions = [text.index(step) for step in steps]
+    assert positions == sorted(positions)
+
+    patch_dir = REPO_ROOT / "images" / "patches" / "comfyui-v0.47.0"
+    manifest_entries = [
+        (patch_dir / name).read_text(encoding="utf-8").strip().split()
+        for name in ("before.sha256", "after.sha256")
+    ]
+    assert all(len(entry) == 2 and re.fullmatch(r"[0-9a-f]{64}", entry[0]) for entry in manifest_entries)
+    before, after = manifest_entries
+    assert before[0] != after[0]
+    assert before[1] == after[1] == "comfy_execution/caching.py"
+    assert (patch_dir / "cache-signature-fragments.patch").is_file()
+    assert (REPO_ROOT / "scripts" / "verify_cache_signature.py").is_file()
+
+
 def test_cuda_dockerfile_preserves_system_comfy_cli_and_model_manager() -> None:
     text = (REPO_ROOT / "images" / "comfyui-cuda12.8-cudnn9-runtime" / "Dockerfile").read_text(encoding="utf-8")
     assert "uv pip install --system --break-system-packages" in text
