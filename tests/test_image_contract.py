@@ -58,7 +58,7 @@ def test_both_images_verify_the_cache_patch_after_upstream_revision(dockerfile: 
         "git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch",
         "git apply /tmp/comfy-cache-patch/cache-signature-fragments.patch",
         "sha256sum -c /tmp/comfy-cache-patch/after.sha256",
-        'PYTHONPATH="${ROOT}" python /tmp/verify_cache_signature.py --cpu',
+        'PYTHONPATH="${ROOT}" python /tmp/comfy-cache-patch/verify_cache_signature.py --cpu',
     )
     positions = [text.index(step) for step in steps]
     assert positions == sorted(positions)
@@ -73,7 +73,7 @@ def test_both_images_verify_the_cache_patch_after_upstream_revision(dockerfile: 
     assert before[0] != after[0]
     assert before[1] == after[1] == "comfy_execution/caching.py"
     assert (patch_dir / "cache-signature-fragments.patch").is_file()
-    assert (REPO_ROOT / "scripts" / "verify_cache_signature.py").is_file()
+    assert (patch_dir / "verify_cache_signature.py").is_file()
 
 
 def test_cuda_dockerfile_preserves_system_comfy_cli_and_model_manager() -> None:

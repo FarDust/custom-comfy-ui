@@ -47,13 +47,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Bound signature allocations during subgraph expansion; see docs/adr/comfyui_gallery_cache_adr.md.
 RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \
-    --mount=type=bind,source=scripts/verify_cache_signature.py,target=/tmp/verify_cache_signature.py \
     cd "${ROOT}" && \
     sha256sum -c /tmp/comfy-cache-patch/before.sha256 && \
     git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch && \
     git apply /tmp/comfy-cache-patch/cache-signature-fragments.patch && \
     sha256sum -c /tmp/comfy-cache-patch/after.sha256 && \
-    PYTHONPATH="${ROOT}" python /tmp/verify_cache_signature.py --cpu
+    PYTHONPATH="${ROOT}" python /tmp/comfy-cache-patch/verify_cache_signature.py --cpu
 
 WORKDIR ${ROOT}
 
