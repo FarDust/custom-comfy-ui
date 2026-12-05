@@ -78,9 +78,11 @@ Three operational requirements drove this upgrade:
      metadata. A full HTTP 200 response replaces the partial file. Verify a
      supplied SHA-256 before publishing the completed file to the model picker.
      The browser form sends provider hashes as JSON text. Normalize that
-     field before creating the download task, and also normalize existing
-     task records when loading them. An absent or empty object needs no
-     checksum. Reject malformed or duplicate hash data before enqueueing.
+     field before creating the download task. An empty object or the
+     browser's `null` and `undefined` sentinels represents an absent checksum.
+     Reject malformed or duplicate data before acknowledging task creation
+     or resume. Keep historical task listing and deletion available when
+     a saved task has invalid hash metadata.
      During controlled rollout, update only code and public frontend assets in
      the persistent addon directory. Keep existing provider settings and task
      files in place. Verify the task route, frontend extension and completion

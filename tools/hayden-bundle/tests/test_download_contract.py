@@ -381,7 +381,7 @@ def test_provider_download_auth_headers(staged_download_module: ast.Module, plat
 @pytest.mark.parametrize(
     "form_hashes",
     [
-        None, "{}", "valid-provider-digest", "bad-provider-digest", "not-json", "null", "[]",
+        None, "{}", "null", "undefined", "valid-provider-digest", "bad-provider-digest", "not-json", "[]",
         '{"SHA256":3}', '{"SHA256":"short"}', '{"AutoV2":"a","AutoV2":"a"}',
         '{"SHA256":"' + "0" * 64 + '","sha256":"' + "1" * 64 + '"}',
         "duplicate-form-fields",
@@ -392,7 +392,7 @@ def test_native_model_form_and_download_completion(
 ) -> None:
     payload = b"normal download fixture"
     expected_digest = sha256(payload).hexdigest()
-    valid_payload = form_hashes in {None, "{}", "valid-provider-digest"}
+    valid_payload = form_hashes in {None, "{}", "null", "undefined", "valid-provider-digest"}
     accepted = valid_payload or form_hashes == "bad-provider-digest"
     expected_hashes = {}
     if form_hashes == "valid-provider-digest":
@@ -510,3 +510,65 @@ def test_preexisting_task_normalizes_persisted_form_json(
     utils.load_dict_pickle_file = lambda _: stored
     expected = {} if stored_shape == "object_without_hashes" else {"SHA256": digest}
     assert method(SimpleNamespace(), "task").hashes == expected
+
+
+def test_bad_historical_hashes_do_not_block_listing_or_deletion(
+    staged_download_module: ast.Module, tmp_path: Path,
+) -> None:
+    fields = {"type": "loras", "pathIndex": 0, "fullname": "fixture.safetensors", "downloadPlatform": "direct"}
+    (tmp_path / "valid.task").write_bytes(pickle.dumps({**fields, "hashes": "{}"}))
+    (tmp_path / "invalid.task").write_bytes(pickle.dumps({**fields, "hashes": "invalid historical JSON"}))
+    (tmp_path / "invalid.download").write_bytes(b"previous partial file")
+    utils = SimpleNamespace(
+        get_download_path=lambda: tmp_path,
+        join_path=os.path.join,
+        get_model_preview_name=lambda _: "no-preview.png",
+        load_dict_pickle_file=lambda filename: pickle.loads(Path(filename).read_bytes()),
+        search_files=lambda directory: [path.name for path in directory.iterdir()],
+        print_error=Mock(),
+        send_json=ignore_event,
+    )
+    first = load_method(staged_download_module, "add_routes", utils=utils)
+    namespace = first.__globals__
+    namespace["folder_paths"] = SimpleNamespace(
+        filter_files_extensions=lambda files, extensions: [
+            name for name in files if Path(name).suffix in extensions
+        ],
+    )
+    instance = SimpleNamespace(download_model_task_status={}, download_model=AsyncMock())
+    for name in (
+        "add_routes", "get_task_content", "get_task_status", "scan_model_download_task_list",
+        "delete_task_status", "delete_model_download_task",
+    ):
+        method = load_method(staged_download_module, name, utils=utils, namespace=namespace)
+        setattr(instance, name, MethodType(method, instance))
+
+    async def exercise() -> None:
+        routes = web.RouteTableDef()
+        instance.add_routes(routes)
+        app = web.Application()
+        app.add_routes(routes)
+        async with TestClient(TestServer(app)) as client:
+            async with client.get("/model-manager/download/task") as response:
+                listing = await response.json()
+            assert listing["success"]
+            assert {item["taskId"] for item in listing["data"]} == {"valid", "invalid"}
+
+            async with client.put("/model-manager/download/invalid", json={"status": "resume"}) as response:
+                receipt = await response.json()
+            assert not receipt["success"]
+            assert "hashes" in receipt["error"]
+            instance.download_model.assert_not_awaited()
+            assert (tmp_path / "invalid.download").is_file()
+
+            async with client.delete("/model-manager/download/invalid") as response:
+                assert (await response.json())["success"]
+            assert not (tmp_path / "invalid.task").exists()
+            assert not (tmp_path / "invalid.download").exists()
+            assert (tmp_path / "valid.task").is_file()
+            async with client.get("/model-manager/download/task") as response:
+                listing = await response.json()
+            assert listing["success"]
+            assert [item["taskId"] for item in listing["data"]] == ["valid"]
+
+    asyncio.run(exercise())
