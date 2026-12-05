@@ -60,22 +60,28 @@ Three operational requirements drove this upgrade:
    - Keep `/stable-diffusion`, `/stable-diffusion/custom_nodes`,
      `config/extra_model_paths.yaml` (`base_path: /data`,
      `custom_nodes: config/comfy/custom_nodes`), and the default entrypoint
-     (`python -u main.py --listen --port 7860`).
+     (`python -u main.py --listen --port 7860 --enable-manager`).
    - `images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile` retains system
      `comfy-cli` installation (`uv pip install --system`) and preinstalled
      `comfyui-model-manager` (verified in build checks), while
      `images/Dockerfile` retains `uv tool install comfy-cli` without baking
      extra custom nodes. Other third-party custom nodes remain mounted from
      persistent volumes rather than baked into the public images.
-   - Install the [ComfyUI-Manager 3.39.2 runtime requirements](https://github.com/Comfy-Org/ComfyUI-Manager/blob/f4fa394e0f03b013f1068c96cff168ad10bd0410/requirements.txt)
-     under the same CUDA constraints in both variants. Its mounted node failed
-     before registering HTTP routes because runtime imports such as `toml`
-     were missing. Pin the additional dependencies and resolve requirements
-     shared with ComfyUI together. Pin the Python uv package to the digest-
-     pinned uv CLI version because Manager invokes it via `python -m uv`.
-     The Manager code and configuration remain
-     on the data mount. A synthetic mounted node imports `git`, `github`,
-     `nio`, `toml` and `chardet` before registering the smoke endpoint.
+   - Resolve the [Manager requirements pinned by ComfyUI v0.47.0](https://github.com/Comfy-Org/ComfyUI/blob/4ff9e8438fef74e5953a852e9ce22b738f0c837a/manager_requirements.txt)
+     with both image variants' runtime requirements and CUDA constraints.
+     Manager 4.5 exposes the current frontend API with its default launch mode.
+     Its [custom-node policy](https://github.com/Comfy-Org/ComfyUI-Manager/blob/0f33b215886f3cbb6a9aea8f812709392d35e80d/comfyui_manager/__init__.py)
+     skips the mounted legacy `comfyui-manager` directory before import when
+     the core Manager is enabled. The legacy directory remains available to
+     the previous digest for rollback. Both Manager versions resolve settings
+     under `<user_directory>/__manager` on the pinned core, so this upgrade
+     needs no separate configuration migration. Hayden's `comfyui-model-manager` and
+     Comfy Mobile Link use independent custom-node names and mounts.
+     Retain the mounted-node dependencies under the same CUDA constraints
+     and pin the Python uv package to the image's uv CLI version.
+     The CPU smoke verifies `/api/v2/manager/version`, the frontend's
+     `supports_csrf_post` capability, and a mounted legacy-name fixture
+     alongside a regular mounted node.
 7. **Isolate PR validation from OIDC credentials and build-context secrets**:
    - `.github/workflows/deploy-to-gcp.yml` grants only `permissions: contents: read`
      at top level and on `build-pr-images` (no `id-token: write`, no secrets),

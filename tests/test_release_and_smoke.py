@@ -242,6 +242,10 @@ def test_smoke_parsers_and_cleanup_error_propagation(
                 )
             if native_failure and url.endswith("/smoke_custom_node/ping"):
                 return httpx.Response(200, json={"ok": True})
+            if url.endswith("/api/v2/manager/version"):
+                return httpx.Response(200, text=smoke.EXPECTED_MANAGER_VERSION)
+            if url.endswith("/api/features"):
+                return httpx.Response(200, json={"extension": {"manager": {"supports_csrf_post": True}}})
             if native_failure and url.endswith("/object_info/LoadDA3Model"):
                 if native_failure == "transport":
                     raise httpx.ReadTimeout("fixture timeout")
@@ -259,6 +263,35 @@ def test_smoke_parsers_and_cleanup_error_propagation(
     assert log_message in msg
     assert "Container cleanup failed" in msg
     assert commands[-2:] == ["logs", "rm"]
+
+
+@pytest.mark.parametrize(
+    ("version", "features", "legacy_status", "failure"),
+    [
+        ("V4.5", {"supports_csrf_post": True}, 404, None),
+        ("V3.39.2", {"supports_csrf_post": True}, 404, "Expected Manager"),
+        ("V4.5", {}, 404, "Missing or malformed Manager frontend capability"),
+        ("V4.5", {"supports_csrf_post": False}, 404, "supports_csrf_post is disabled"),
+        ("V4.5", {"supports_csrf_post": True}, 200, "Mounted legacy Manager fixture must be skipped"),
+    ],
+)
+def test_manager_api_requires_v4_ui_and_suppresses_mounted_legacy(
+    version: str, features: dict[str, bool], legacy_status: int, failure: str | None
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/manager/version":
+            return httpx.Response(200, text=version)
+        if request.url.path == "/api/features":
+            return httpx.Response(200, json={"extension": {"manager": features}})
+        assert request.url.path == smoke.LEGACY_MANAGER_PING_PATH
+        return httpx.Response(legacy_status)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        if failure:
+            with pytest.raises(RuntimeError, match=failure):
+                smoke.verify_manager_api(client, "http://example.test")
+        else:
+            assert smoke.verify_manager_api(client, "http://example.test") == "V4.5"
 
 
 @pytest.mark.parametrize(

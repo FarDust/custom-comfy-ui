@@ -16,7 +16,7 @@ the default entrypoint port (7860) with an isolated custom node mounted at
 /data/config/comfy/custom_nodes.
 The mounted node imports the ComfyUI-Manager dependencies that the base runtime
 does not guarantee, so their absence also fails startup verification.
-Native DA3 and Qwen Image 2.1 registration is verified without loading weights.
+Confirm the Manager API and frontend capability flag and verify native node registration without weights.
 As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 """
 
@@ -39,6 +39,8 @@ from rich.console import Console
 
 EXPECTED_COMFYUI_COMMIT: Final = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
 EXPECTED_COMFYUI_VERSION: Final = "0.47.0"
+EXPECTED_MANAGER_VERSION: Final = "V4.5"
+LEGACY_MANAGER_PING_PATH: Final = "/smoke_legacy_manager/ping"
 EXPECTED_TORCH_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_TORCHVISION_PREFIX: Final = "0.25.0+cu128"
 EXPECTED_TORCHAUDIO_PREFIX: Final = "2.10.0+cu128"
@@ -201,6 +203,42 @@ def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]
     return list(REQUIRED_NATIVE_NODE_INPUTS)
 
 
+class ManagerFeatures(BaseModel):
+    supports_csrf_post: bool = Field(strict=True)
+
+
+class ExtensionFeatures(BaseModel):
+    manager: ManagerFeatures
+
+
+class ServerFeatures(BaseModel):
+    extension: ExtensionFeatures
+
+
+def verify_manager_api(client: httpx.Client, base_url: str) -> str:
+    version = client.get(f"{base_url}/api/v2/manager/version")
+    if version.status_code != 200 or version.text.strip() != EXPECTED_MANAGER_VERSION:
+        raise RuntimeError(
+            f"Expected Manager {EXPECTED_MANAGER_VERSION} on /api/v2/manager/version, "
+            f"got HTTP {version.status_code}: {version.text}"
+        )
+
+    features = client.get(f"{base_url}/api/features")
+    if features.status_code != 200:
+        raise RuntimeError(f"Manager frontend capability check returned HTTP {features.status_code}")
+    try:
+        supports_post = ServerFeatures.model_validate_json(features.content).extension.manager.supports_csrf_post
+    except ValidationError as error:
+        raise RuntimeError("Missing or malformed Manager frontend capability supports_csrf_post") from error
+    if not supports_post:
+        raise RuntimeError("Manager frontend capability supports_csrf_post is disabled")
+
+    legacy = client.get(f"{base_url}{LEGACY_MANAGER_PING_PATH}")
+    if legacy.status_code != 404:
+        raise RuntimeError(f"Mounted legacy Manager fixture must be skipped, got HTTP {legacy.status_code}")
+    return version.text.strip()
+
+
 def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]:
     """Start the candidate on its default port (7860) in --cpu mode and verify HTTP endpoints."""
     with tempfile.TemporaryDirectory(prefix="comfyui-smoke-") as tmp:
@@ -208,6 +246,14 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
         custom_nodes = root / "data" / "config" / "comfy" / "custom_nodes" / "smoke_node"
         custom_nodes.mkdir(parents=True)
         (custom_nodes / "__init__.py").write_text(SMOKE_NODE_SOURCE, encoding="utf-8", newline="\n")
+
+        legacy_manager = custom_nodes.with_name("comfyui-manager")
+        legacy_manager.mkdir()
+        (legacy_manager / "__init__.py").write_text(
+            SMOKE_NODE_SOURCE.replace("/smoke_custom_node/ping", LEGACY_MANAGER_PING_PATH),
+            encoding="utf-8",
+            newline="\n",
+        )
 
         container_name = f"comfyui-smoke-{uuid.uuid4().hex[:12]}"
         launched = False
@@ -286,6 +332,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                     f"Expected ComfyUI {EXPECTED_COMFYUI_VERSION}, got {stats.system.comfyui_version}"
                                 )
                             try:
+                                manager_version = verify_manager_api(client, base_url)
                                 native_nodes = verify_native_node_schemas(client, base_url)
                             except RuntimeError as error:
                                 try:
@@ -299,6 +346,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 "system_stats": stats.model_dump(),
                                 "mounted_custom_node_ping": ping_body,
                                 "native_nodes": native_nodes,
+                                "manager_version": manager_version,
                             }
                             break
                         last_error = f"HTTP {resp.status_code}"
