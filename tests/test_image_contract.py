@@ -244,3 +244,34 @@ def test_python_scripts_parse_and_meet_floor_and_ceiling(rel_path: str) -> None:
     ast.parse(source)
     assert len(source.splitlines()) <= 1000
     assert 'requires-python = ">=3.12"' in source
+
+
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
+def test_dockerfile_packages_gallery_with_both_dependency_locks(dockerfile: Path) -> None:
+    text = dockerfile.read_text(encoding="utf-8")
+    assert re.search(r"FROM node:24\.23\.0-bookworm-slim@sha256:[0-9a-f]{64} AS output-gallery-web", text)
+    steps = (
+        "COPY tools/output-gallery/frontend/package.json tools/output-gallery/frontend/package-lock.json ./",
+        "npm ci --no-audit --no-fund",
+        "COPY tools/output-gallery/frontend/src ./src",
+        "RUN npm run build",
+        "FROM scratch AS output-gallery-assets",
+    )
+    assert [text.index(step) for step in steps] == sorted(text.index(step) for step in steps)
+    assert "source=tools/output-gallery,target=/tmp/output-gallery" in text
+    assert "uv export --project /tmp/output-gallery --locked --no-dev --no-emit-project" in text
+    assert "-c /tmp/output-gallery-constraints.txt" in text
+    assert "trimesh /tmp/output-gallery" in text
+    assert "COPY tools/output-gallery/comfy_extension/__init__.py ${ROOT}/custom_nodes/comfy_output_gallery/__init__.py" in text
+    assert "COPY --from=output-gallery-assets / ${ROOT}/custom_nodes/comfy_output_gallery/web/" in text
+    assert "ENV COMFY_OUTPUT_GALLERY_ENABLED=false" in text
+
+
+@pytest.mark.parametrize("workflow", ["deploy-to-gcp.yml", "semantic-release.yml"])
+def test_existing_image_contract_jobs_run_the_gallery_suite(workflow: str) -> None:
+    steps = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / workflow).read_text(
+        encoding="utf-8"
+    ))["jobs"]["contract-tests"]["steps"]
+    gallery_step = next(step for step in steps if step["name"] == "Run output gallery tests")
+    assert gallery_step["working-directory"] == "tools/output-gallery"
+    assert gallery_step["run"] == "uv run --locked --python 3.12 pytest -q tests"

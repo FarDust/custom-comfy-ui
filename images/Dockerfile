@@ -1,3 +1,15 @@
+# Build the opt-in gallery extension without adding Node.js to the ComfyUI runtime.
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS output-gallery-web
+WORKDIR /build/output-gallery/frontend
+COPY tools/output-gallery/frontend/package.json tools/output-gallery/frontend/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY tools/output-gallery/frontend/tsconfig.json tools/output-gallery/frontend/vite.config.ts ./
+COPY tools/output-gallery/frontend/src ./src
+RUN npm run build
+
+FROM scratch AS output-gallery-assets
+COPY --from=output-gallery-web /build/output-gallery/comfy_extension/web/ /
+
 # Pinned Python 3.12 + PyTorch 2.10.0 CUDA 12.8 / cuDNN 9 base; as decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca
 
@@ -33,12 +45,16 @@ RUN uv tool install comfy-cli && \
 COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/
 COPY config/requirements-wan-video-wrapper.txt /tmp/
 
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=bind,source=tools/output-gallery,target=/tmp/output-gallery \
+    --mount=type=cache,target=/root/.cache/uv \
+    uv export --project /tmp/output-gallery --locked --no-dev --no-emit-project --no-hashes \
+      --output-file /tmp/output-gallery-constraints.txt && \
     git clone --depth 1 --branch "${COMFYUI_TAG}" https://github.com/Comfy-Org/ComfyUI.git "${ROOT}" && \
     test "$(git -C "${ROOT}" rev-parse HEAD)" = "${COMFYUI_COMMIT}" && \
     uv pip install --system --break-system-packages --python "$(command -v python)" \
       --extra-index-url https://download.pytorch.org/whl/cu128 \
       --index-strategy unsafe-best-match \
+      -c /tmp/output-gallery-constraints.txt \
       -c /tmp/constraints-cu128.txt \
       -r "${ROOT}/requirements.txt" \
       -r "${ROOT}/manager_requirements.txt" \
@@ -46,8 +62,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       -r /tmp/requirements-wan-video-wrapper.txt \
       av pyhocon sageattention diffusers bitsandbytes \
       omegaconf opencv-python-headless markdownify==1.2.4 \
-      plyfile ftfy scikit-image trimesh && \
-    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt /tmp/requirements-wan-video-wrapper.txt
+      plyfile ftfy scikit-image trimesh /tmp/output-gallery && \
+    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt /tmp/requirements-wan-video-wrapper.txt /tmp/output-gallery-constraints.txt
 
 # Bound signature allocations during subgraph expansion; see docs/adr/comfyui_gallery_cache_adr.md.
 RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \
@@ -71,8 +87,11 @@ print('Verified runtime:', sys.version.split()[0], torch.__version__, torchvisio
 WORKDIR ${ROOT}
 
 COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml
+COPY tools/output-gallery/comfy_extension/__init__.py ${ROOT}/custom_nodes/comfy_output_gallery/__init__.py
+COPY --from=output-gallery-assets / ${ROOT}/custom_nodes/comfy_output_gallery/web/
 
-ENV NVIDIA_VISIBLE_DEVICES=all \
+ENV COMFY_OUTPUT_GALLERY_ENABLED=false \
+    NVIDIA_VISIBLE_DEVICES=all \
     PYTHONPATH="${ROOT}" \
     CLI_ARGS=""
 

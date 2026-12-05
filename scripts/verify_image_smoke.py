@@ -62,6 +62,8 @@ CONTAINER_DEFAULT_PORT: Final = 7860
 HAYDEN_NODE_NAME: Final = "comfyui-model-manager"
 HAYDEN_WEB_ASSET: Final = "index-lW3bMtiI.js"
 HAYDEN_BUNDLE_PROJECT: Final = Path(__file__).resolve().parents[1] / "tools" / "hayden-bundle"
+GALLERY_ASSET_LIST: Final = "/api/output-gallery/assets"
+GALLERY_SCRIPT_PATH: Final = "/extensions/comfy_output_gallery/scoped-output-gallery.js"
 FUN_CONTROL_NODE_ID: Final = "ZImageFunControlnet"
 FUN_CONTROL_INPUT_TYPES: Final = {"image": "IMAGE", "inpaint_image": "IMAGE", "mask": "MASK"}
 REQUIRED_NATIVE_NODE_INPUTS: Final = {
@@ -291,6 +293,34 @@ def verify_hayden_api(client: httpx.Client, base_url: str) -> None:
         raise RuntimeError(f"Mounted Hayden frontend asset unavailable: HTTP {asset.status_code}")
 
 
+def verify_gallery_default_dark(client: httpx.Client, base_url: str) -> None:
+    assets = client.get(f"{base_url}{GALLERY_ASSET_LIST}")
+    if assets.status_code != 404:
+        raise RuntimeError(f"Default image must hide the gallery endpoint, got HTTP {assets.status_code}")
+    extensions = client.get(f"{base_url}/extensions")
+    if extensions.status_code != 200:
+        raise RuntimeError(f"ComfyUI extension listing failed with HTTP {extensions.status_code}")
+    script_paths = extensions.json()
+    if not isinstance(script_paths, list) or GALLERY_SCRIPT_PATH in script_paths:
+        raise RuntimeError("Default image must omit the gallery from the native extension listing")
+
+
+def verify_gallery_packaging(image: str, timeout: float) -> dict[str, object]:
+    probe = (
+        Path(__file__).resolve().parents[1]
+        / "tools" / "output-gallery" / "tests" / "stock_comfy_probe.py"
+    )
+    proc = _run(
+        [
+            "docker", "run", "--rm", "--network", "none", "--entrypoint", "python",
+            "--mount", f"type=bind,src={probe},dst=/tmp/stock_comfy_probe.py,readonly",
+            image, "/tmp/stock_comfy_probe.py",
+        ],
+        timeout=timeout,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
 def prepare_wan_fixture(destination: Path) -> None:
     archive_bytes = bytearray()
     try:
@@ -415,6 +445,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 manager_version = verify_manager_api(client, base_url)
                                 native_nodes = verify_native_node_schemas(client, base_url)
                                 verify_hayden_api(client, base_url)
+                                verify_gallery_default_dark(client, base_url)
                                 wan_nodes = verify_registered_node_schemas(
                                     client, base_url, dict.fromkeys(WAN_REQUIRED_NODE_IDS, ())
                                 )
@@ -490,7 +521,9 @@ def main(image: str = typer.Argument(..., help="Local Docker image tag to verify
     )
     http_info = verify_cpu_http_startup(image, cfg)
     console.print("[green]CPU HTTP startup and custom_nodes route verified.[/green]")
-    print(json.dumps({"image": image, "static": static_info, "http": http_info}, indent=2))
+    gallery_info = verify_gallery_packaging(image, cfg.command_timeout_s)
+    console.print("[green]Opt-in gallery extension and authenticated route boundary verified.[/green]")
+    print(json.dumps({"image": image, "static": static_info, "http": http_info, "gallery": gallery_info}, indent=2))
 
 
 if __name__ == "__main__":

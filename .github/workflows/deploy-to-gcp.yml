@@ -72,6 +72,11 @@ jobs:
       working-directory: tools/hayden-bundle
       run: uv run --locked pytest -q tests
 
+
+    - name: Run output gallery tests
+      working-directory: tools/output-gallery
+      run: uv run --locked --python 3.12 pytest -q tests
+
   discover-dockerfiles:
     runs-on: ubuntu-latest
     timeout-minutes: 5
