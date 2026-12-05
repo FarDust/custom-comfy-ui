@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       -r "${ROOT}/manager_requirements.txt" \
       -r /tmp/requirements-mounted-manager.txt \
       av pyhocon sageattention diffusers bitsandbytes \
-      omegaconf opencv-python-headless \
+      omegaconf opencv-python-headless markdownify==1.2.4 \
       plyfile ftfy scikit-image trimesh && \
     rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt
 
@@ -58,18 +58,15 @@ RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-ca
 
 WORKDIR ${ROOT}
 
-RUN comfy --skip-prompt node registry-install comfyui-model-manager && \
-    comfy --skip-prompt tracking disable
+RUN comfy --skip-prompt tracking disable
 
 RUN python -c "\
-import pathlib, sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \
+import sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \
 assert sys.version_info >= (3, 12), f'Python >=3.12 required, got {sys.version}'; \
 assert torch.__version__ == '2.10.0+cu128', f'Unexpected torch: {torch.__version__}'; \
 assert torchvision.__version__ == '0.25.0+cu128', f'Unexpected torchvision: {torchvision.__version__}'; \
 assert torchaudio.__version__ == '2.10.0+cu128', f'Unexpected torchaudio: {torchaudio.__version__}'; \
 assert torch.version.cuda == '12.8', f'Unexpected CUDA: {torch.version.cuda}'; \
-nodes = list(pathlib.Path('/stable-diffusion/custom_nodes').iterdir()); \
-assert any('model-manager' in p.name.lower() or 'model_manager' in p.name.lower() for p in nodes), f'comfyui-model-manager missing from {nodes}'; \
 print('Verified runtime:', sys.version.split()[0], torch.__version__, torchvision.__version__, torchaudio.__version__, 'aiohttp', aiohttp.__version__)"
 
 COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml

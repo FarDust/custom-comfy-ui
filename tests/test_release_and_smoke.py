@@ -253,6 +253,7 @@ def test_smoke_parsers_and_cleanup_error_propagation(
             return httpx.Response(404, text="not found")
 
     monkeypatch.setattr(smoke, "_run", fake_run)
+    monkeypatch.setattr(smoke, "prepare_hayden_fixture", lambda *_: None)
     monkeypatch.setattr(smoke.httpx, "Client", FakeClient)
 
     cfg = smoke.SmokeSettings(startup_timeout_s=5.0, poll_interval_s=0.01)
@@ -369,6 +370,7 @@ def test_smoke_cleanup_timeout_preserves_primary_error_and_launch_timeout_cleans
         raise AssertionError(f"Unexpected cmd: {cmd}")
 
     monkeypatch.setattr(smoke, "_run", fake_run_launch_timeout)
+    monkeypatch.setattr(smoke, "prepare_hayden_fixture", lambda *_: None)
     cfg = smoke.SmokeSettings(startup_timeout_s=5.0, poll_interval_s=0.01)
     with pytest.raises(RuntimeError) as excinfo:
         smoke.verify_cpu_http_startup("local:candidate", cfg)

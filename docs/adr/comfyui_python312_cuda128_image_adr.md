@@ -62,11 +62,22 @@ Three operational requirements drove this upgrade:
      `custom_nodes: config/comfy/custom_nodes`), and the default entrypoint
      (`python -u main.py --listen --port 7860 --enable-manager`).
    - `images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile` retains system
-     `comfy-cli` installation (`uv pip install --system`) and preinstalled
-     `comfyui-model-manager` (verified in build checks), while
-     `images/Dockerfile` retains `uv tool install comfy-cli` without baking
-     extra custom nodes. Other third-party custom nodes remain mounted from
-     persistent volumes rather than baked into the public images.
+     `comfy-cli` installation (`uv pip install --system`), while
+     `images/Dockerfile` retains `uv tool install comfy-cli`. Both variants
+     install Hayden's `markdownify` dependency. The single Hayden Model
+     Manager provider comes from the persistent custom-node mount.
+   - Stage the [Registry-active Hayden 2.8.5](https://registry.comfy.org/nodes/comfyui-model-manager)
+     source and release web assets with `uv run --project tools/hayden-bundle
+     --locked hayden-bundle <new-staging-directory>`. The staging tool checks
+     both archive hashes and applies the local compatibility patch.
+     An absent or blank optional preview skips retrieval and preserves task
+     creation. Resumed downloads validate partial response ranges and replace
+     the partial bytes on a full HTTP 200 response.
+     During controlled rollout, update only code and public frontend assets in
+     the persistent addon directory. Keep existing provider settings and task
+     files in place. Verify the task route, frontend extension and completion
+     of a representative model download after startup. Preserve the previous
+     source and image digest for rollback.
    - Resolve the [Manager requirements pinned by ComfyUI v0.47.0](https://github.com/Comfy-Org/ComfyUI/blob/4ff9e8438fef74e5953a852e9ce22b738f0c837a/manager_requirements.txt)
      with both image variants' runtime requirements and CUDA constraints.
      Manager 4.5 exposes the current frontend API with its default launch mode.

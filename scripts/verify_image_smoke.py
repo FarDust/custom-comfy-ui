@@ -29,7 +29,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 import typer
@@ -47,6 +47,9 @@ EXPECTED_TORCHAUDIO_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_CUDA: Final = "12.8"
 EXPECTED_UV_VERSION: Final = "0.12.5"
 CONTAINER_DEFAULT_PORT: Final = 7860
+HAYDEN_NODE_NAME: Final = "comfyui-model-manager"
+HAYDEN_WEB_ASSET: Final = "index-lW3bMtiI.js"
+HAYDEN_BUNDLE_PROJECT: Final = Path(__file__).resolve().parents[1] / "tools" / "hayden-bundle"
 FUN_CONTROL_NODE_ID: Final = "ZImageFunControlnet"
 FUN_CONTROL_INPUT_TYPES: Final = {"image": "IMAGE", "inpaint_image": "IMAGE", "mask": "MASK"}
 REQUIRED_NATIVE_NODE_INPUTS: Final = {
@@ -155,6 +158,8 @@ def verify_static_runtime(image: str, timeout: float = 120.0) -> dict[str, str]:
         "yaml_text = pathlib.Path('/stable-diffusion/extra_model_paths.yaml').read_text(encoding='utf-8'); "
         "assert 'base_path: /data' in yaml_text and 'custom_nodes: config/comfy/custom_nodes' in yaml_text; "
         "assert pathlib.Path('/stable-diffusion/custom_nodes').is_dir(); "
+        "assert not pathlib.Path('/stable-diffusion/custom_nodes/comfyui-model-manager').exists(); "
+        "from importlib.metadata import version; assert version('markdownify') == '1.2.4'; "
         "assert pathlib.Path('/usr/local/lib/libcuda.so').is_file(); "
         "uv_cli = subprocess.check_output(['uv', '--version'], text=True).split()[1]; "
         "uv_module = subprocess.check_output([sys.executable, '-m', 'uv', '--version'], text=True).split()[1]; "
@@ -239,6 +244,35 @@ def verify_manager_api(client: httpx.Client, base_url: str) -> str:
     return version.text.strip()
 
 
+class HaydenTaskList(BaseModel):
+    success: Literal[True]
+    data: list[dict[str, object]]
+
+
+def prepare_hayden_fixture(destination: Path, timeout: float) -> None:
+    _run(
+        ["uv", "run", "--project", str(HAYDEN_BUNDLE_PROJECT), "--locked", "hayden-bundle", str(destination)],
+        timeout=timeout,
+    )
+    # The tested addon lives on the existing read-only /data smoke mount.
+    (destination / "downloads").mkdir()
+
+
+def verify_hayden_api(client: httpx.Client, base_url: str) -> None:
+    tasks = client.get(f"{base_url}/model-manager/download/task")
+    if tasks.status_code != 200:
+        raise RuntimeError(f"Mounted Hayden task route returned HTTP {tasks.status_code}")
+    try:
+        initial_tasks = HaydenTaskList.model_validate_json(tasks.content)
+    except ValidationError as error:
+        raise RuntimeError("Mounted Hayden task route returned malformed JSON") from error
+    if initial_tasks.data:
+        raise RuntimeError("Mounted Hayden smoke fixture unexpectedly contains persisted tasks")
+    asset = client.get(f"{base_url}/extensions/{HAYDEN_NODE_NAME}/{HAYDEN_WEB_ASSET}")
+    if asset.status_code != 200 or "javascript" not in asset.headers.get("content-type", ""):
+        raise RuntimeError(f"Mounted Hayden frontend asset unavailable: HTTP {asset.status_code}")
+
+
 def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]:
     """Start the candidate on its default port (7860) in --cpu mode and verify HTTP endpoints."""
     with tempfile.TemporaryDirectory(prefix="comfyui-smoke-") as tmp:
@@ -254,6 +288,8 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
             encoding="utf-8",
             newline="\n",
         )
+
+        prepare_hayden_fixture(custom_nodes.with_name(HAYDEN_NODE_NAME), cfg.command_timeout_s)
 
         container_name = f"comfyui-smoke-{uuid.uuid4().hex[:12]}"
         launched = False
@@ -334,6 +370,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                             try:
                                 manager_version = verify_manager_api(client, base_url)
                                 native_nodes = verify_native_node_schemas(client, base_url)
+                                verify_hayden_api(client, base_url)
                             except RuntimeError as error:
                                 try:
                                     logs = _container_logs(container_name, cfg.command_timeout_s)
@@ -347,6 +384,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 "mounted_custom_node_ping": ping_body,
                                 "native_nodes": native_nodes,
                                 "manager_version": manager_version,
+                                "hayden_frontend_asset": HAYDEN_WEB_ASSET,
                             }
                             break
                         last_error = f"HTTP {resp.status_code}"

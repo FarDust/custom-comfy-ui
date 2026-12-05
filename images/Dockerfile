@@ -43,7 +43,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       -r "${ROOT}/manager_requirements.txt" \
       -r /tmp/requirements-mounted-manager.txt \
       av pyhocon sageattention diffusers bitsandbytes \
-      omegaconf opencv-python-headless \
+      omegaconf opencv-python-headless markdownify==1.2.4 \
       plyfile ftfy scikit-image trimesh && \
     rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt
 
