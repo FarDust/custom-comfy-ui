@@ -41,6 +41,8 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert "COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/" in text
     assert '-r "${ROOT}/manager_requirements.txt"' in text
     assert "-r /tmp/requirements-mounted-manager.txt" in text
+    assert "COPY config/requirements-wan-video-wrapper.txt /tmp/" in text
+    assert "-r /tmp/requirements-wan-video-wrapper.txt" in text
     assert "https://download.pytorch.org/whl/cu128" in text
     assert "COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml" in text
     assert 'ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860", "--enable-manager"]' in text

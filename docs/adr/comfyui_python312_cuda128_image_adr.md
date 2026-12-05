@@ -82,6 +82,25 @@ Three operational requirements drove this upgrade:
      The CPU smoke verifies `/api/v2/manager/version`, the frontend's
      `supports_csrf_post` capability, and a mounted legacy-name fixture
      alongside a regular mounted node.
+   - Resolve the missing Python dependencies for [ComfyUI-WanVideoWrapper](https://github.com/kijai/ComfyUI-WanVideoWrapper)
+     in both image variants under the existing Torch and CUDA constraints.
+     The Apache-2.0 project has 6,852 GitHub stars as of 2026-12-05, above
+     the 1,000-star adoption threshold. Its dependency set is verified using
+     the active [Comfy Registry 1.4.7 release](https://registry.comfy.org/nodes/ComfyUI-WanVideoWrapper).
+     Use the image's existing headless OpenCV build for the wrapper's `cv2`
+     imports. The smoke test checks the published ZIP's SHA-256 before mounting
+     it as an isolated test fixture and queries representative nodes from all
+     five required registration groups. Models and optional GPU nodes have
+     their own runtime acceptance checks.
+     Accelerate (9,965 stars) and PEFT (21,950) come from Hugging Face under
+     Apache-2.0. GGUF is the MIT-licensed Python package from llama.cpp
+     (137,488 stars), and Google maintains BSD-3-Clause Protobuf (72,213).
+     The wrapper specifically depends on pyloudnorm (MIT, 796 stars) for
+     loudness normalization, so the complete dependency set retains it.
+   - The complete, verified node snapshot belongs in the persistent custom
+     node mount. Restore a partial mount through a separately verified
+     snapshot installation that preserves the previous directory for rollback.
+     Image dependency updates alone cannot repair missing node source files.
 7. **Isolate PR validation from OIDC credentials and build-context secrets**:
    - `.github/workflows/deploy-to-gcp.yml` grants only `permissions: contents: read`
      at top level and on `build-pr-images` (no `id-token: write`, no secrets),
