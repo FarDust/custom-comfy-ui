@@ -16,7 +16,7 @@ the default entrypoint port (7860) with an isolated custom node mounted at
 /data/config/comfy/custom_nodes.
 The mounted node imports the ComfyUI-Manager dependencies that the base runtime
 does not guarantee, so their absence also fails startup verification.
-Confirm the Manager API and frontend capability flag and verify native node registration without weights.
+Verify Manager frontend compatibility, native nodes and a pinned mounted WanVideoWrapper without model weights.
 As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 """
 
@@ -28,8 +28,11 @@ import subprocess
 import tempfile
 import time
 import uuid
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import Final
+from zipfile import BadZipFile, ZipFile
 
 import httpx
 import typer
@@ -41,6 +44,15 @@ EXPECTED_COMFYUI_COMMIT: Final = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
 EXPECTED_COMFYUI_VERSION: Final = "0.47.0"
 EXPECTED_MANAGER_VERSION: Final = "V4.5"
 LEGACY_MANAGER_PING_PATH: Final = "/smoke_legacy_manager/ping"
+WAN_REGISTRY_VERSION: Final = "1.4.7"
+WAN_ARCHIVE_SHA256: Final = "50ccbf1d3cc63367c65193603b66b42d8ea74496834a2f9d8fdbbd333ef27fa6"
+WAN_ARCHIVE_BYTES: Final = 19_114_232
+WAN_ARCHIVE_URL: Final = (
+    f"https://cdn.comfy.org/kijai/ComfyUI-WanVideoWrapper/{WAN_REGISTRY_VERSION}/node.zip"
+)
+WAN_REQUIRED_NODE_IDS: Final = (
+    "WanVideoDecode", "WanVideoSampler", "WanVideoModelLoader", "WanVideoImageResizeToClosest", "WanVideoTeaCache",
+)
 EXPECTED_TORCH_PREFIX: Final = "2.10.0+cu128"
 EXPECTED_TORCHVISION_PREFIX: Final = "0.25.0+cu128"
 EXPECTED_TORCHAUDIO_PREFIX: Final = "2.10.0+cu128"
@@ -175,7 +187,13 @@ def _container_logs(container: str, timeout: float) -> str:
 
 def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]:
     """Confirm the live API has the core schemas used by both native workflows."""
-    for node_id, required_inputs in REQUIRED_NATIVE_NODE_INPUTS.items():
+    return verify_registered_node_schemas(client, base_url, REQUIRED_NATIVE_NODE_INPUTS)
+
+
+def verify_registered_node_schemas(
+    client: httpx.Client, base_url: str, node_inputs: dict[str, tuple[str, ...]]
+) -> list[str]:
+    for node_id, required_inputs in node_inputs.items():
         try:
             response = client.get(f"{base_url}/object_info/{node_id}")
         except httpx.RequestError as error:
@@ -187,7 +205,7 @@ def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]
         except ValueError as error:
             raise RuntimeError(f"Node {node_id} schema returned invalid JSON") from error
         if not isinstance(raw, dict) or node_id not in raw:
-            raise RuntimeError(f"Required native node {node_id} was not registered")
+            raise RuntimeError(f"Required node {node_id} was not registered")
         try:
             schema = NativeNodeInfo.model_validate(raw[node_id])
         except ValidationError as error:
@@ -200,7 +218,7 @@ def verify_native_node_schemas(client: httpx.Client, base_url: str) -> list[str]
                 socket_schema = schema.input.optional.get(socket)
                 if not socket_schema or socket_schema[0] != expected_type:
                     raise RuntimeError(f"Node {node_id} requires optional socket {socket} of type {expected_type}")
-    return list(REQUIRED_NATIVE_NODE_INPUTS)
+    return list(node_inputs)
 
 
 class ManagerFeatures(BaseModel):
@@ -239,6 +257,31 @@ def verify_manager_api(client: httpx.Client, base_url: str) -> str:
     return version.text.strip()
 
 
+def prepare_wan_fixture(destination: Path) -> None:
+    archive_bytes = bytearray()
+    try:
+        with httpx.stream("GET", WAN_ARCHIVE_URL, timeout=30.0, follow_redirects=True) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                if len(archive_bytes) + len(chunk) > WAN_ARCHIVE_BYTES:
+                    raise RuntimeError("WanVideoWrapper Registry archive exceeded its expected size")
+                archive_bytes.extend(chunk)
+    except httpx.HTTPError as error:
+        raise RuntimeError(
+            f"WanVideoWrapper Registry download failed for version {WAN_REGISTRY_VERSION}: {error}"
+        ) from error
+    if len(archive_bytes) != WAN_ARCHIVE_BYTES or sha256(archive_bytes).hexdigest() != WAN_ARCHIVE_SHA256:
+        raise RuntimeError("WanVideoWrapper Registry archive does not match the pinned digest")
+
+    try:
+        with ZipFile(BytesIO(archive_bytes)) as snapshot:
+            if "__init__.py" not in snapshot.namelist():
+                raise RuntimeError("WanVideoWrapper Registry archive lacks its entry point")
+            snapshot.extractall(destination)
+    except BadZipFile as error:
+        raise RuntimeError("WanVideoWrapper Registry archive is not a valid ZIP") from error
+
+
 def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]:
     """Start the candidate on its default port (7860) in --cpu mode and verify HTTP endpoints."""
     with tempfile.TemporaryDirectory(prefix="comfyui-smoke-") as tmp:
@@ -254,6 +297,8 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
             encoding="utf-8",
             newline="\n",
         )
+
+        prepare_wan_fixture(custom_nodes.with_name("ComfyUI-WanVideoWrapper"))
 
         container_name = f"comfyui-smoke-{uuid.uuid4().hex[:12]}"
         launched = False
@@ -334,6 +379,9 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                             try:
                                 manager_version = verify_manager_api(client, base_url)
                                 native_nodes = verify_native_node_schemas(client, base_url)
+                                wan_nodes = verify_registered_node_schemas(
+                                    client, base_url, dict.fromkeys(WAN_REQUIRED_NODE_IDS, ())
+                                )
                             except RuntimeError as error:
                                 try:
                                     logs = _container_logs(container_name, cfg.command_timeout_s)
@@ -347,6 +395,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 "mounted_custom_node_ping": ping_body,
                                 "native_nodes": native_nodes,
                                 "manager_version": manager_version,
+                                "wan_nodes": wan_nodes,
                             }
                             break
                         last_error = f"HTTP {resp.status_code}"

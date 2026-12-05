@@ -31,6 +31,7 @@ RUN uv tool install comfy-cli && \
     comfy --skip-prompt tracking disable
 
 COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/
+COPY config/requirements-wan-video-wrapper.txt /tmp/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     git clone --depth 1 --branch "${COMFYUI_TAG}" https://github.com/Comfy-Org/ComfyUI.git "${ROOT}" && \
@@ -42,10 +43,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       -r "${ROOT}/requirements.txt" \
       -r "${ROOT}/manager_requirements.txt" \
       -r /tmp/requirements-mounted-manager.txt \
+      -r /tmp/requirements-wan-video-wrapper.txt \
       av pyhocon sageattention diffusers bitsandbytes \
       omegaconf opencv-python-headless \
       plyfile ftfy scikit-image trimesh && \
-    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt
+    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt /tmp/requirements-wan-video-wrapper.txt
 
 # Bound signature allocations during subgraph expansion; see docs/adr/comfyui_gallery_cache_adr.md.
 RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \
