@@ -46,6 +46,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       plyfile ftfy scikit-image trimesh && \
     rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt
 
+# Bound signature allocations during subgraph expansion; see docs/adr/comfyui_gallery_cache_adr.md.
+RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \
+    cd "${ROOT}" && \
+    sha256sum -c /tmp/comfy-cache-patch/before.sha256 && \
+    git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch && \
+    git apply /tmp/comfy-cache-patch/cache-signature-fragments.patch && \
+    sha256sum -c /tmp/comfy-cache-patch/after.sha256 && \
+    PYTHONPATH="${ROOT}" python /tmp/comfy-cache-patch/verify_cache_signature.py --cpu
+
 RUN python -c "\
 import sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \
 assert sys.version_info >= (3, 12), f'Python >=3.12 required, got {sys.version}'; \

@@ -1,0 +1,123 @@
+--- a/comfy_execution/caching.py
++++ b/comfy_execution/caching.py
+@@ -2,6 +2,7 @@
+ import bisect
+ import itertools
+ import logging
++import math
+ import time
+ import torch
+ from typing import Sequence, Mapping, Dict
+@@ -9,6 +10,7 @@
+ from comfy.system_memory import virtual_memory_available
+ from comfy_execution.graph import DynamicPrompt
+ from abc import ABC, abstractmethod
++from contextvars import ContextVar
+
+ import nodes
+
+@@ -80,6 +82,50 @@
+             self.keys[node_id] = (node_id, node["class_type"])
+             self.subcache_keys[node_id] = (node_id, node["class_type"])
+
++_signature_fragments = ContextVar("comfy_signature_fragments", default=None)
++_MAX_FRAGMENTS = 4096
++_MAX_KEY_CHARS = 4096
++_MAX_TOTAL_KEY_CHARS = 2_000_000
++
++
++class _SignatureFragmentBatch:
++    def __init__(self):
++        self.fragments = {}
++        self.key_chars = 0
++        self.active = True
++
++    def close(self):
++        self.active = False
++        self.fragments.clear()
++
++    def freeze(self, fragment):
++        key = repr(fragment)
++        existing = self.fragments.get(key)
++        if existing is not None:
++            return existing
++        frozen = to_hashable(fragment)
++        if (len(key) <= _MAX_KEY_CHARS and len(self.fragments) < _MAX_FRAGMENTS
++                and self.key_chars + len(key) <= _MAX_TOTAL_KEY_CHARS):
++            self.fragments[key] = frozen
++            self.key_chars += len(key)
++        return frozen
++
++
++def _is_stable_fragment_value(value, depth=0):
++    value_type = type(value)
++    if value_type in (str, bytes):
++        return len(value) <= 1024
++    if value_type is int:
++        return value.bit_length() <= 64
++    if value_type in (bool, type(None)):
++        return True
++    if value_type is float:
++        return math.isfinite(value)
++    if value_type is tuple:
++        return depth < 2 and len(value) <= 4 and all(_is_stable_fragment_value(item, depth + 1) for item in value)
++    return False
++
++
+ class CacheKeySetInputSignature(CacheKeySet):
+     def __init__(self, dynprompt, node_ids, is_changed_cache):
+         super().__init__(dynprompt, node_ids, is_changed_cache)
+@@ -90,14 +136,20 @@
+         return False
+
+     async def add_keys(self, node_ids):
+-        for node_id in node_ids:
+-            if node_id in self.keys:
+-                continue
+-            if not self.dynprompt.has_node(node_id):
+-                continue
+-            node = self.dynprompt.get_node(node_id)
+-            self.keys[node_id] = await self.get_node_signature(self.dynprompt, node_id)
+-            self.subcache_keys[node_id] = (node_id, node["class_type"])
++        batch = _SignatureFragmentBatch()
++        token = _signature_fragments.set(batch)
++        try:
++            for node_id in node_ids:
++                if node_id in self.keys:
++                    continue
++                if not self.dynprompt.has_node(node_id):
++                    continue
++                node = self.dynprompt.get_node(node_id)
++                self.keys[node_id] = await self.get_node_signature(self.dynprompt, node_id)
++                self.subcache_keys[node_id] = (node_id, node["class_type"])
++        finally:
++            batch.close()
++            _signature_fragments.reset(token)
+
+     async def get_node_signature(self, dynprompt, node_id):
+         signature = []
+@@ -105,7 +157,23 @@
+         signature.append(await self.get_immediate_node_signature(dynprompt, node_id, order_mapping))
+         for ancestor_id in ancestors:
+             signature.append(await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping))
+-        return to_hashable(signature)
++        batch = _signature_fragments.get()
++        if batch is None or not batch.active:
++            return to_hashable(signature)
++
++        # Preserve each fragment's canonical shape and freeze only after all
++        # change callbacks have completed, just as in the original signature.
++        frozen = []
++        for fragment in signature:
++            if (
++                type(fragment) is list
++                and len(fragment) <= 32
++                and all(_is_stable_fragment_value(value) for value in fragment)
++            ):
++                frozen.append(batch.freeze(fragment))
++            else:
++                frozen.append(to_hashable(fragment))
++        return frozenset(enumerate(frozen))
+
+     async def get_immediate_node_signature(self, dynprompt, node_id, ancestor_order_mapping):
+         if not dynprompt.has_node(node_id):
