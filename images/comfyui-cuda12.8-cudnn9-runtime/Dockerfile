@@ -28,6 +28,7 @@ ENV LIBRARY_PATH="/usr/local/lib" \
 COPY --from=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1 /uv /uvx /usr/local/bin/
 
 COPY config/constraints-cu128.txt config/requirements-mounted-manager.txt /tmp/
+COPY config/requirements-wan-video-wrapper.txt /tmp/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system --break-system-packages --python "$(command -v python)" \
@@ -41,10 +42,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       -r "${ROOT}/requirements.txt" \
       -r "${ROOT}/manager_requirements.txt" \
       -r /tmp/requirements-mounted-manager.txt \
+      -r /tmp/requirements-wan-video-wrapper.txt \
       av pyhocon sageattention diffusers bitsandbytes \
       omegaconf opencv-python-headless markdownify==1.2.4 \
       plyfile ftfy scikit-image trimesh && \
-    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt
+    rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt /tmp/requirements-wan-video-wrapper.txt
 
 # Bound signature allocations during subgraph expansion; see docs/adr/comfyui_gallery_cache_adr.md.
 RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \

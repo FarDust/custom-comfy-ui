@@ -6,8 +6,12 @@ import importlib.util
 import json
 import subprocess
 import sys
+from contextlib import contextmanager
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
+from zipfile import ZipFile
 
 import httpx
 import pytest
@@ -254,6 +258,7 @@ def test_smoke_parsers_and_cleanup_error_propagation(
 
     monkeypatch.setattr(smoke, "_run", fake_run)
     monkeypatch.setattr(smoke, "prepare_hayden_fixture", lambda *_: None)
+    monkeypatch.setattr(smoke, "prepare_wan_fixture", lambda _: None)
     monkeypatch.setattr(smoke.httpx, "Client", FakeClient)
 
     cfg = smoke.SmokeSettings(startup_timeout_s=5.0, poll_interval_s=0.01)
@@ -264,6 +269,36 @@ def test_smoke_parsers_and_cleanup_error_propagation(
     assert log_message in msg
     assert "Container cleanup failed" in msg
     assert commands[-2:] == ["logs", "rm"]
+
+
+@pytest.mark.parametrize("damage", [None, "size", "digest", "entrypoint"])
+def test_wan_registry_fixture_requires_exact_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, damage: str | None
+) -> None:
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("README.md" if damage == "entrypoint" else "__init__.py", "# fixture\n")
+    payload = buffer.getvalue()
+    requests = []
+
+    @contextmanager
+    def stream(method: str, url: str, **kwargs: object):
+        requests.append((method, url))
+        yield httpx.Response(200, content=payload, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(smoke.httpx, "stream", stream)
+    monkeypatch.setattr(smoke, "WAN_ARCHIVE_BYTES", len(payload) - (damage == "size"))
+    monkeypatch.setattr(smoke, "WAN_ARCHIVE_SHA256", "0" * 64 if damage == "digest" else sha256(payload).hexdigest())
+    destination = tmp_path / "mounted-node"
+    errors = {"size": "exceeded", "digest": "pinned digest", "entrypoint": "lacks its entry point"}
+    if damage:
+        with pytest.raises(RuntimeError, match=errors[damage]):
+            smoke.prepare_wan_fixture(destination)
+        assert not destination.exists()
+    else:
+        smoke.prepare_wan_fixture(destination)
+        assert (destination / "__init__.py").read_text(encoding="utf-8") == "# fixture\n"
+    assert requests == [("GET", smoke.WAN_ARCHIVE_URL)]
 
 
 @pytest.mark.parametrize(
@@ -371,6 +406,7 @@ def test_smoke_cleanup_timeout_preserves_primary_error_and_launch_timeout_cleans
 
     monkeypatch.setattr(smoke, "_run", fake_run_launch_timeout)
     monkeypatch.setattr(smoke, "prepare_hayden_fixture", lambda *_: None)
+    monkeypatch.setattr(smoke, "prepare_wan_fixture", lambda _: None)
     cfg = smoke.SmokeSettings(startup_timeout_s=5.0, poll_interval_s=0.01)
     with pytest.raises(RuntimeError) as excinfo:
         smoke.verify_cpu_http_startup("local:candidate", cfg)
