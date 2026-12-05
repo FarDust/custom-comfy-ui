@@ -1,14 +1,16 @@
 --- a/py/download.py
 +++ b/py/download.py
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,9 @@
  import os
 +import re
++from contextlib import ExitStack
 +from hashlib import file_digest, sha256
 +from pathlib import Path
++from urllib.parse import urldefrag
  import uuid
  import time
  import requests
-@@ -326,7 +329,8 @@
+@@ -326,7 +331,8 @@
  
          try:
              preview_file = task_data.pop("previewFile", None)
@@ -18,27 +20,19 @@
              self.set_task_content(task_id, task_data)
              task_status = TaskStatus(
                  taskId=task_id,
-@@ -441,6 +445,19 @@
+@@ -441,6 +447,11 @@
              Restore the model information from the task file
              and move the model file to the target directory.
              """
-+            sha256_values = {
-+                value
-+                for name, value in (task_content.hashes or {}).items()
-+                if name.casefold() == "sha256"
-+            }
-+            if sha256_values:
-+                expected = next(iter(sha256_values))
-+                if len(sha256_values) != 1 or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
-+                    raise RuntimeError("Download task reported an invalid SHA-256")
++            if expected_digest:
 +                with open(download_tmp_file, "rb") as downloaded_file:
-+                    if file_digest(downloaded_file, "sha256").hexdigest() != expected.lower():
++                    if file_digest(downloaded_file, "sha256").hexdigest() != expected_digest.lower():
 +                        raise RuntimeError("Downloaded file does not match the expected SHA-256")
 +            validator_path.unlink(missing_ok=True)
              model_type = task_content.type
              path_index = task_content.pathIndex
              fullname = task_content.fullname
-@@ -481,69 +498,108 @@
+@@ -481,69 +492,138 @@
          download_path = utils.get_download_path()
          download_tmp_file = utils.join_path(download_path, f"{task_id}.download")
  
@@ -50,8 +44,25 @@
 +        def strong_etag(value):
 +            return re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value)
 +
++        def resource_id(url):
++            # Requests supplies the prepared URL, including any effective query.
++            return sha256(urldefrag(url).url.encode("utf-8")).hexdigest()
++
++        sha256_values = {
++            value
++            for name, value in (task_content.hashes or {}).items()
++            if name.casefold() == "sha256"
++        }
++        expected_digest = next(iter(sha256_values), None)
++        if sha256_values and (
++            len(sha256_values) != 1
++            or not isinstance(expected_digest, str)
++            or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_digest)
++        ):
++            raise RuntimeError("Download task reported an invalid SHA-256")
++
 +        validator_path = Path(download_tmp_file).with_suffix(".etag")
-+        source_key = sha256(model_url.encode("utf-8")).hexdigest()
++        source_key = resource_id(model_url)
 +        downloaded_size = os.path.getsize(download_tmp_file) if os.path.isfile(download_tmp_file) else 0
          total_size = task_content.sizeBytes
 -
@@ -64,26 +75,31 @@
 -
 -        response = requests.get(
 +        validator = ""
++        previous_resource = ""
 +        if downloaded_size and (not total_size or downloaded_size < total_size):
 +            try:
-+                stored_source, _, stored_tag = validator_path.read_text(encoding="utf-8").partition("\n")
-+            except (FileNotFoundError, UnicodeDecodeError):
++                stored_source, stored_resource, stored_tag = validator_path.read_text(encoding="utf-8").splitlines()
++            except (FileNotFoundError, UnicodeDecodeError, ValueError):
 +                pass
 +            else:
-+                if stored_source == source_key and strong_etag(stored_tag):
++                if stored_source == source_key and re.fullmatch(r"[0-9a-f]{64}", stored_resource) and strong_etag(stored_tag):
 +                    validator = stored_tag
++                    previous_resource = stored_resource
 +
-+        request_headers = {**headers, "Accept-Encoding": "identity"}
++        full_request_headers = {**headers, "Accept-Encoding": "identity"}
++        request_headers = full_request_headers.copy()
 +        if validator:
 +            request_headers["Range"] = f"bytes={downloaded_size}-"
 +            request_headers["If-Range"] = validator
 +
-+        with requests.get(
-             url=model_url,
++        def open_download(request_headers):
++            return requests.get(
+-            url=model_url,
 -            headers=headers,
-+            headers=request_headers,
-             stream=True,
-             allow_redirects=True,
+-            stream=True,
+-            allow_redirects=True,
++                url=model_url, headers=request_headers, stream=True, allow_redirects=True,
++            )
 -        )
 -
 -        if response.status_code not in (200, 206):
@@ -123,7 +139,14 @@
 -
 -                if time.time() - last_update_time >= interval:
 -                    await update_progress()
-+        ) as response:
++        with ExitStack() as streams:
++            response = streams.enter_context(open_download(request_headers))
++            response_resource = resource_id(response.url)
++            if response.status_code == 206 and validator and not expected_digest and response_resource != previous_resource:
++                streams.pop_all().close()
++                validator = ""
++                response = streams.enter_context(open_download(full_request_headers))
++                response_resource = resource_id(response.url)
 +            if response.status_code not in (200, 206):
 +                raise RuntimeError(f"Failed to download {task_content.fullname}, status code: {response.status_code}")
 +
@@ -171,7 +194,11 @@
 +                    # Change the validator only after truncating the old representation.
 +                    validator_path.unlink(missing_ok=True)
 +                    if strong_etag(response_tag):
-+                        validator_path.write_text(f"{source_key}\n{response_tag}", encoding="utf-8", newline="\n")
++                        validator_path.write_text(
++                            f"{source_key}\n{response_resource}\n{response_tag}",
++                            encoding="utf-8",
++                            newline="\n",
++                        )
 +                if total_size != response_total:
 +                    total_size = response_total
 +                    task_content.sizeBytes = total_size

@@ -3,7 +3,7 @@
 import ast
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from hashlib import file_digest, sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -13,6 +13,7 @@ import time
 from threading import Thread
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from urllib.parse import urldefrag
 import uuid
 from unittest.mock import AsyncMock, Mock
 
@@ -38,8 +39,10 @@ def load_method(
         "os": os,
         "re": re,
         "Path": Path,
+        "ExitStack": ExitStack,
         "sha256": sha256,
         "file_digest": file_digest,
+        "urldefrag": urldefrag,
         "time": SimpleNamespace(time=time.time, sleep=lambda _: None),
         "uuid": uuid,
         "config": SimpleNamespace(user_agent="test-only"),
@@ -147,7 +150,8 @@ def run_model_download(
     url = "https://huggingface.co/example/fixture/resolve/main/result.safetensors"
     etag_path = tmp_path / "task.etag"
     if stored_tag is not None:
-        etag_path.write_text(f"{sha256(url.encode()).hexdigest()}\n{stored_tag}", encoding="utf-8")
+        source_key = sha256(url.encode()).hexdigest()
+        etag_path.write_text(f"{source_key}\n{source_key}\n{stored_tag}", encoding="utf-8")
 
     response_headers = {
         "content-length": str(len(body) if content_length is None else content_length),
@@ -157,7 +161,7 @@ def run_model_download(
         response_headers["content-range"] = range_header
     requests = Mock()
     requests.get.return_value = nullcontext(SimpleNamespace(
-        status_code=status, headers=response_headers, iter_content=lambda **_: iter([body]),
+        url=url, status_code=status, headers=response_headers, iter_content=lambda **_: iter([body]),
     ))
     content = SimpleNamespace(
         type="loras", pathIndex=0, fullname=model.name, description="test", sizeBytes=initial_total,
@@ -243,13 +247,25 @@ def test_model_completion_verifies_supplied_sha256(
     )
 
 
-def test_pause_and_resume_against_http_fixture(staged_download_module: ast.ClassDef, tmp_path: Path) -> None:
-    body = b"hayden-fixture" * 2048
+@pytest.mark.parametrize("retarget", [False, True])
+def test_pause_and_resume_against_http_fixture(
+    staged_download_module: ast.ClassDef, tmp_path: Path, retarget: bool,
+) -> None:
+    original_body = b"hayden-fixture" * 2048
+    replacement_body = b"HAYDEN-FIXTURE" * 2048
     observed_headers: list[tuple[str | None, str | None]] = []
     etag = '"local-fixture"'
 
     class DownloadFixture(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            if self.path == "/fixture":
+                revision = "new" if retarget and observed_headers else "original"
+                self.send_response(302)
+                self.send_header("Location", f"/payload?revision={revision}")
+                self.end_headers()
+                return
+
+            body = replacement_body if self.path.endswith("=new") else original_body
             range_header = self.headers.get("Range")
             validator = self.headers.get("If-Range")
             observed_headers.append((range_header, validator))
@@ -286,7 +302,7 @@ def test_pause_and_resume_against_http_fixture(staged_download_module: ast.Class
             content = SimpleNamespace(
                 type="loras", pathIndex=0, fullname=model.name, description="test", sizeBytes=0,
                 downloadUrl=f"http://127.0.0.1:{server.server_port}/fixture",
-                hashes={"SHA256": sha256(body).hexdigest()}, to_dict=lambda: {},
+                hashes=None if retarget else {"SHA256": sha256(original_body).hexdigest()}, to_dict=lambda: {},
             )
             instance = SimpleNamespace(
                 get_task_status=lambda _: task_status, get_task_content=lambda _: content, set_task_content=Mock(),
@@ -294,7 +310,7 @@ def test_pause_and_resume_against_http_fixture(staged_download_module: ast.Class
             transfer = load_method(staged_download_module, "download_model_file", utils=utils, requests=requests)
             asyncio.run(transfer(instance, "task", {}, pause_after_progress, interval=0))
             assert not model.exists()
-            assert (tmp_path / "task.download").read_bytes() == body[:8192]
+            assert (tmp_path / "task.download").read_bytes() == original_body[:8192]
             assert (tmp_path / "task.etag").is_file()
 
             task_status.status = "doing"
@@ -303,8 +319,11 @@ def test_pause_and_resume_against_http_fixture(staged_download_module: ast.Class
             server.shutdown()
             worker.join(timeout=3)
 
-    assert observed_headers == [(None, None), ("bytes=8192-", etag)]
-    assert model.read_bytes() == body
+    expected_headers = [(None, None), ("bytes=8192-", etag)]
+    if retarget:
+        expected_headers.append((None, None))
+    assert observed_headers == expected_headers
+    assert model.read_bytes() == (replacement_body if retarget else original_body)
     assert not (tmp_path / "task.download").exists()
     assert not (tmp_path / "task.etag").exists()
 
