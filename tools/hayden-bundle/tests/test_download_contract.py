@@ -4,19 +4,24 @@ import ast
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
+import pickle
 import re
 import time
 from threading import Thread
-from types import ModuleType, SimpleNamespace
-from typing import Any
+from types import MethodType, ModuleType, SimpleNamespace
+from typing import Any, Literal, Optional, Union
 from urllib.parse import urldefrag
 import uuid
 from unittest.mock import AsyncMock, Mock
 
+from aiohttp import FormData, web
+from aiohttp.test_utils import TestClient, TestServer
 import pytest
 import requests
 
@@ -24,18 +29,14 @@ from hayden_bundle.bundle import prepare_bundle
 
 
 @pytest.fixture(scope="module")
-def staged_download_module(tmp_path_factory: pytest.TempPathFactory) -> ast.ClassDef:
+def staged_download_module(tmp_path_factory: pytest.TempPathFactory) -> ast.Module:
     package = tmp_path_factory.mktemp("hayden") / "bundle"
     prepare_bundle(package, timeout_seconds=20)
-    source = ast.parse((package / "py/download.py").read_bytes())
-    return next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "ModelDownload")
+    return ast.parse((package / "py/download.py").read_bytes())
 
 
-def load_method(
-    source: ast.ClassDef, name: str, *, utils: SimpleNamespace, requests: ModuleType | Mock | None = None,
-):
-    method = next(node for node in source.body if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
-    namespace = {
+def runtime_namespace(utils: SimpleNamespace, requests: ModuleType | Mock | None) -> dict[str, Any]:
+    return {
         "os": os,
         "re": re,
         "Path": Path,
@@ -49,10 +50,33 @@ def load_method(
         "Callable": Callable,
         "Awaitable": Awaitable,
         "Any": Any,
+        "Optional": Optional,
+        "Literal": Literal,
+        "Union": Union,
+        "dataclass": dataclass,
+        "json": json,
+        "web": web,
         "utils": utils,
         "requests": requests,
         "TaskStatus": lambda **fields: SimpleNamespace(**fields, to_dict=lambda: fields),
     }
+
+
+def load_method(
+    source: ast.Module, name: str, *, utils: SimpleNamespace, requests: ModuleType | Mock | None = None,
+    namespace: dict[str, Any] | None = None,
+):
+    model_class = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "ModelDownload")
+    declarations = [
+        node for node in source.body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in {"normalize_hashes", "TaskContent", "TaskStatus"}
+    ]
+    method = next(
+        node for node in model_class.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name == name
+    )
+    if namespace is None:
+        namespace = runtime_namespace(utils, requests)
+        exec(compile(ast.Module(body=declarations, type_ignores=[]), "Hayden patched download.py", "exec"), namespace)
     exec(compile(ast.Module(body=[method], type_ignores=[]), "Hayden patched download.py", "exec"), namespace)
     return namespace[name]
 
@@ -63,7 +87,7 @@ async def ignore_event(*_args: object) -> None:
 
 @pytest.mark.parametrize("preview", [None, "", "  \t", "https://example.invalid/preview.webp"])
 def test_create_optional_preview(
-    staged_download_module: ast.ClassDef, tmp_path: Path, preview: str | None
+    staged_download_module: ast.Module, tmp_path: Path, preview: str | None
 ) -> None:
     saved_preview = Mock()
     task_info = {
@@ -114,7 +138,7 @@ def test_create_optional_preview(
     ],
 )
 def test_complete_model_range_contract(
-    staged_download_module: ast.ClassDef,
+    staged_download_module: ast.Module,
     tmp_path: Path,
     status: int,
     range_header: str | None,
@@ -129,7 +153,7 @@ def test_complete_model_range_contract(
 
 
 def run_model_download(
-    staged_download_module: ast.ClassDef,
+    staged_download_module: ast.Module,
     tmp_path: Path,
     status: int,
     range_header: str | None,
@@ -165,7 +189,7 @@ def run_model_download(
     ))
     content = SimpleNamespace(
         type="loras", pathIndex=0, fullname=model.name, description="test", sizeBytes=initial_total,
-        downloadUrl=url, hashes=hashes, to_dict=lambda: {},
+        downloadUrl=url, hashes=hashes or {}, to_dict=lambda: {},
     )
     task_status = SimpleNamespace(status="doing", to_dict=lambda: {})
     instance = SimpleNamespace(
@@ -207,7 +231,7 @@ def run_model_download(
 
 @pytest.mark.parametrize("stored_tag", [None, 'W/"fixture-v1"'])
 def test_legacy_or_weak_partial_restarts(
-    staged_download_module: ast.ClassDef, tmp_path: Path, stored_tag: str | None
+    staged_download_module: ast.Module, tmp_path: Path, stored_tag: str | None
 ) -> None:
     run_model_download(
         staged_download_module, tmp_path, 200, None, b"fresh-model", 11, True, None, stored_tag=stored_tag,
@@ -216,7 +240,7 @@ def test_legacy_or_weak_partial_restarts(
 
 @pytest.mark.parametrize(("stored_tag", "response_tag"), [(None, '"fixture-v1"'), ('"fixture-v1"', '"fixture-v2"')])
 def test_partial_requires_same_strong_validator(
-    staged_download_module: ast.ClassDef, tmp_path: Path, stored_tag: str | None, response_tag: str,
+    staged_download_module: ast.Module, tmp_path: Path, stored_tag: str | None, response_tag: str,
 ) -> None:
     run_model_download(
         staged_download_module, tmp_path, 206, "bytes 3-10/11", b"sh-model", 11, False, "strong ETag",
@@ -226,7 +250,7 @@ def test_partial_requires_same_strong_validator(
 
 @pytest.mark.parametrize(("body", "error"), [(b"long-model", "exceeded"), (b"sh-mode", "did not fill")])
 def test_partial_body_matches_declared_span(
-    staged_download_module: ast.ClassDef, tmp_path: Path, body: bytes, error: str,
+    staged_download_module: ast.Module, tmp_path: Path, body: bytes, error: str,
 ) -> None:
     run_model_download(
         staged_download_module, tmp_path, 206, "bytes 3-10/11", body, 11, False, error,
@@ -236,10 +260,10 @@ def test_partial_body_matches_declared_span(
 
 @pytest.mark.parametrize(
     ("expected", "error"),
-    [(sha256(b"fresh-model").hexdigest().upper(), None), ("0" * 64, "expected SHA-256"), ("bad", "invalid SHA-256")],
+    [(sha256(b"fresh-model").hexdigest().upper(), None), ("0" * 64, "expected SHA-256")],
 )
 def test_model_completion_verifies_supplied_sha256(
-    staged_download_module: ast.ClassDef, tmp_path: Path, expected: str, error: str | None,
+    staged_download_module: ast.Module, tmp_path: Path, expected: str, error: str | None,
 ) -> None:
     run_model_download(
         staged_download_module, tmp_path, 206, "bytes 3-10/11", b"sh-model", 11, error is None, error,
@@ -249,7 +273,7 @@ def test_model_completion_verifies_supplied_sha256(
 
 @pytest.mark.parametrize("retarget", [False, True])
 def test_pause_and_resume_against_http_fixture(
-    staged_download_module: ast.ClassDef, tmp_path: Path, retarget: bool,
+    staged_download_module: ast.Module, tmp_path: Path, retarget: bool,
 ) -> None:
     original_body = b"hayden-fixture" * 2048
     replacement_body = b"HAYDEN-FIXTURE" * 2048
@@ -302,7 +326,7 @@ def test_pause_and_resume_against_http_fixture(
             content = SimpleNamespace(
                 type="loras", pathIndex=0, fullname=model.name, description="test", sizeBytes=0,
                 downloadUrl=f"http://127.0.0.1:{server.server_port}/fixture",
-                hashes=None if retarget else {"SHA256": sha256(original_body).hexdigest()}, to_dict=lambda: {},
+                hashes={} if retarget else {"SHA256": sha256(original_body).hexdigest()}, to_dict=lambda: {},
             )
             instance = SimpleNamespace(
                 get_task_status=lambda _: task_status, get_task_content=lambda _: content, set_task_content=Mock(),
@@ -329,7 +353,7 @@ def test_pause_and_resume_against_http_fixture(
 
 
 @pytest.mark.parametrize("platform", ["huggingface", "civitai", "direct"])
-def test_provider_download_auth_headers(staged_download_module: ast.ClassDef, platform: str) -> None:
+def test_provider_download_auth_headers(staged_download_module: ast.Module, platform: str) -> None:
     status = SimpleNamespace(platform=platform, status="pause", to_dict=lambda: {})
     credentials = SimpleNamespace(get_value=Mock(return_value="synthetic-test-value"))
     transfer = AsyncMock()
@@ -352,3 +376,137 @@ def test_provider_download_auth_headers(staged_download_module: ast.ClassDef, pl
     else:
         credentials.get_value.assert_not_called()
     assert transfer.call_args.kwargs["headers"] == expected_headers
+
+
+@pytest.mark.parametrize(
+    "form_hashes",
+    [
+        None, "{}", "valid-provider-digest", "bad-provider-digest", "not-json", "null", "[]",
+        '{"SHA256":3}', '{"SHA256":"short"}', '{"AutoV2":"a","AutoV2":"a"}',
+        '{"SHA256":"' + "0" * 64 + '","sha256":"' + "1" * 64 + '"}',
+        "duplicate-form-fields",
+    ],
+)
+def test_native_model_form_and_download_completion(
+    staged_download_module: ast.Module, tmp_path: Path, form_hashes: str | None,
+) -> None:
+    payload = b"normal download fixture"
+    expected_digest = sha256(payload).hexdigest()
+    valid_payload = form_hashes in {None, "{}", "valid-provider-digest"}
+    accepted = valid_payload or form_hashes == "bad-provider-digest"
+    expected_hashes = {}
+    if form_hashes == "valid-provider-digest":
+        expected_hashes = {"SHA256": expected_digest.upper()}
+        form_hashes = json.dumps({"sha256": expected_digest.upper()})
+    if form_hashes == "bad-provider-digest":
+        expected_hashes = {"SHA256": "0" * 64}
+        form_hashes = json.dumps(expected_hashes)
+
+    model = tmp_path / "fixture.safetensors"
+    requested: list[str] = []
+    events: list[tuple[str, object]] = []
+
+    async def send_json(event: str, content: object) -> None:
+        events.append((event, content))
+
+    def save_dict(filename: str, value: dict[str, object]) -> None:
+        Path(filename).write_bytes(pickle.dumps(value))
+
+    def load_dict(filename: str) -> dict[str, object]:
+        return pickle.loads(Path(filename).read_bytes())
+
+    utils = SimpleNamespace(
+        get_download_path=lambda: tmp_path,
+        join_path=os.path.join,
+        get_full_path=lambda *_: model,
+        save_model_preview=Mock(),
+        save_dict_pickle_file=save_dict,
+        load_dict_pickle_file=load_dict,
+        get_model_preview_name=lambda _: "no-preview.png",
+        rename_model=lambda source, destination: Path(source).replace(destination),
+        send_json=send_json,
+        print_error=Mock(),
+    )
+    thread_pool = SimpleNamespace(submit=Mock(return_value="Doing"))
+    instance = SimpleNamespace(
+        download_model_task_status={}, download_thread_pool=thread_pool, api_key=Mock(),
+    )
+    first = load_method(staged_download_module, "add_routes", utils=utils, requests=requests)
+    namespace = first.__globals__
+    for name in (
+        "add_routes", "create_model_download_task", "set_task_content", "get_task_content", "get_task_status",
+        "download_model", "download_model_file",
+    ):
+        method = load_method(staged_download_module, name, utils=utils, requests=requests, namespace=namespace)
+        setattr(instance, name, MethodType(method, instance))
+
+    async def serve_payload(request: web.Request) -> web.Response:
+        requested.append(request.path)
+        return web.Response(body=payload, headers={"ETag": '"native-form-fixture"'})
+
+    async def exercise() -> None:
+        routes = web.RouteTableDef()
+        instance.add_routes(routes)
+        app = web.Application()
+        app.add_routes(routes)
+        app.router.add_get("/fixture", serve_payload)
+        async with TestClient(TestServer(app)) as client:
+            form = FormData()
+            fields = {
+                "type": "loras", "pathIndex": "0", "fullname": model.name, "description": "fixture",
+                "downloadPlatform": "direct", "downloadUrl": str(client.make_url("/fixture")),
+                "sizeBytes": str(len(payload)), "previewFile": " ",
+            }
+            if form_hashes is not None:
+                fields["hashes"] = form_hashes
+            for key, value in fields.items():
+                form.add_field(key, value, content_type="text/plain")
+            if form_hashes == "duplicate-form-fields":
+                form.add_field("hashes", "{}", content_type="text/plain")
+            assert form.is_multipart
+
+            response = await client.post("/model-manager/model", data=form)
+            receipt = await response.json()
+            assert receipt["success"] == accepted
+            if not accepted:
+                error = receipt["error"].casefold()
+                assert "hash" in error or "sha-256" in error
+                assert not list(tmp_path.iterdir())
+                thread_pool.submit.assert_not_called()
+                return
+
+            task_id = receipt["data"]["taskId"]
+            assert instance.get_task_content(task_id).hashes == expected_hashes
+            worker, queued = thread_pool.submit.call_args.args
+            assert queued == task_id
+            await asyncio.to_thread(asyncio.run, worker(task_id))
+            assert requested == ["/fixture"]
+            assert model.exists() == valid_payload
+            assert (("complete_download_task", task_id) in events) == valid_payload
+            if valid_payload:
+                assert model.read_bytes() == payload
+            else:
+                assert "expected SHA-256" in utils.print_error.call_args.args[0]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stored_shape", ["mapping", "object", "object_without_hashes"])
+def test_preexisting_task_normalizes_persisted_form_json(
+    staged_download_module: ast.Module, tmp_path: Path, stored_shape: str,
+) -> None:
+    (tmp_path / "task.task").touch()
+    utils = SimpleNamespace(get_download_path=lambda: tmp_path, join_path=os.path.join)
+    method = load_method(staged_download_module, "get_task_content", utils=utils)
+    task_content = method.__globals__["TaskContent"]
+    digest = "2" * 64
+    stored_hashes = json.dumps({"sha256": digest})
+    if stored_shape == "mapping":
+        stored = {"hashes": stored_hashes}
+    else:
+        stored = task_content.__new__(task_content)
+        if stored_shape == "object":
+            stored.hashes = stored_hashes
+    utils.load_dict_pickle_file = lambda _: stored
+    expected = {} if stored_shape == "object_without_hashes" else {"SHA256": digest}
+    assert method(SimpleNamespace(), "task").hashes == expected
