@@ -32,6 +32,7 @@ def load_method(source: ast.ClassDef, name: str, *, utils: SimpleNamespace, requ
         "re": re,
         "time": SimpleNamespace(time=time.time, sleep=lambda _: None),
         "uuid": uuid,
+        "config": SimpleNamespace(user_agent="test-only"),
         "Callable": Callable,
         "Awaitable": Awaitable,
         "Any": Any,
@@ -87,12 +88,13 @@ def test_create_optional_preview(
 
 
 @pytest.mark.parametrize(
-    ("status", "range_header", "body", "initial_total", "finished"),
+    ("status", "range_header", "body", "initial_total", "finished", "invalid_range"),
     [
-        (200, None, b"fresh-model", 11, True),
-        (206, "bytes 3-10/11", b"sh-model", 11, True),
-        (206, "bytes 3-10/*", b"sh-model", 11, True),
-        (206, "bytes 3-10/*", b"sh-model", 0, False),
+        (200, None, b"fresh-model", 11, True, False),
+        (206, "bytes 3-10/11", b"sh-model", 11, True, False),
+        (206, "bytes 3-10/*", b"sh-model", 11, True, False),
+        (206, "bytes 3-10/*", b"sh-model", 0, False, False),
+        (206, "bytes 4-10/11", b"h-model", 11, False, True),
     ],
 )
 def test_complete_model_range_contract(
@@ -103,6 +105,7 @@ def test_complete_model_range_contract(
     body: bytes,
     initial_total: int,
     finished: bool,
+    invalid_range: bool,
 ) -> None:
     download = tmp_path / "task.download"
     download.write_bytes(b"fre")
@@ -135,6 +138,12 @@ def test_complete_model_range_contract(
     )
     method = load_method(staged_download_module, "download_model_file", utils=utils, requests=requests)
     headers = {"User-Agent": "test-only"}
+    if invalid_range:
+        with pytest.raises(RuntimeError, match="requested range"):
+            asyncio.run(method(instance, "task", headers, ignore_event))
+        assert download.read_bytes() == b"fre"
+        assert not model.exists()
+        return
     asyncio.run(method(instance, "task", headers, ignore_event))
     assert requests.get.call_args.kwargs["headers"] == {"User-Agent": "test-only", "Range": "bytes=3-"}
     if finished:
@@ -145,3 +154,29 @@ def test_complete_model_range_contract(
         assert not model.exists()
         assert download.read_bytes() == b"fresh-model"
         assert task_status.status == "pause"
+
+
+@pytest.mark.parametrize("platform", ["huggingface", "civitai", "direct"])
+def test_provider_download_auth_headers(staged_download_module: ast.ClassDef, platform: str) -> None:
+    status = SimpleNamespace(platform=platform, status="pause", to_dict=lambda: {})
+    credentials = SimpleNamespace(get_value=Mock(return_value="synthetic-test-value"))
+    transfer = AsyncMock()
+    thread = SimpleNamespace(submit=Mock(return_value="Waiting"))
+    provider = SimpleNamespace(
+        api_key=credentials,
+        download_model_file=transfer,
+        download_thread_pool=thread,
+        get_task_status=lambda _: status,
+    )
+    start = load_method(staged_download_module, "download_model", utils=SimpleNamespace(send_json=ignore_event))
+    asyncio.run(start(provider, "task", None))
+    runner, task_id = thread.submit.call_args.args
+    asyncio.run(runner(task_id))
+    assert transfer.await_count == 1
+    expected_headers = {"User-Agent": "test-only"}
+    if platform in {"huggingface", "civitai"}:
+        expected_headers["Authorization"] = "Bearer synthetic-test-value"
+        credentials.get_value.assert_called_once_with(platform)
+    else:
+        credentials.get_value.assert_not_called()
+    assert transfer.call_args.kwargs["headers"] == expected_headers
