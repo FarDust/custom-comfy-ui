@@ -49,10 +49,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \
     cd "${ROOT}" && \
     sha256sum -c /tmp/comfy-cache-patch/before.sha256 && \
-    git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch && \
-    git apply /tmp/comfy-cache-patch/cache-signature-fragments.patch && \
+    git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch /tmp/comfy-cache-patch/origin-middleware-dns.patch && \
+    git apply /tmp/comfy-cache-patch/cache-signature-fragments.patch /tmp/comfy-cache-patch/origin-middleware-dns.patch && \
     sha256sum -c /tmp/comfy-cache-patch/after.sha256 && \
-    PYTHONPATH="${ROOT}" python /tmp/comfy-cache-patch/verify_cache_signature.py --cpu
+    PYTHONPATH="${ROOT}" python /tmp/comfy-cache-patch/verify_cache_signature.py --cpu && \
+    python /tmp/comfy-cache-patch/verify_origin_middleware.py "${ROOT}/server.py"
 
 WORKDIR ${ROOT}
 

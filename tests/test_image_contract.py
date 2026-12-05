@@ -64,16 +64,34 @@ def test_both_images_verify_the_cache_patch_after_upstream_revision(dockerfile: 
     assert positions == sorted(positions)
 
     patch_dir = REPO_ROOT / "images" / "patches" / "comfyui-v0.47.0"
-    manifest_entries = [
-        (patch_dir / name).read_text(encoding="utf-8").strip().split()
+    manifests = [
+        dict(
+            (filename, digest)
+            for digest, filename in (
+                line.split() for line in (patch_dir / name).read_text(encoding="utf-8").splitlines()
+            )
+        )
         for name in ("before.sha256", "after.sha256")
     ]
-    assert all(len(entry) == 2 and re.fullmatch(r"[0-9a-f]{64}", entry[0]) for entry in manifest_entries)
-    before, after = manifest_entries
-    assert before[0] != after[0]
-    assert before[1] == after[1] == "comfy_execution/caching.py"
-    assert (patch_dir / "cache-signature-fragments.patch").is_file()
-    assert (patch_dir / "verify_cache_signature.py").is_file()
+    before, after = manifests
+    expected_files = {"comfy_execution/caching.py", "server.py"}
+    assert before.keys() == after.keys() == expected_files
+    for filename in expected_files:
+        assert re.fullmatch(r"[0-9a-f]{64}", before[filename])
+        assert re.fullmatch(r"[0-9a-f]{64}", after[filename])
+        assert before[filename] != after[filename]
+    for name in (
+        "cache-signature-fragments.patch",
+        "origin-middleware-dns.patch",
+        "verify_cache_signature.py",
+        "verify_origin_middleware.py",
+    ):
+        assert (patch_dir / name).is_file()
+    origin_patch = "/tmp/comfy-cache-patch/origin-middleware-dns.patch"
+    for command in ("git apply --check", "git apply"):
+        assert f"{command} /tmp/comfy-cache-patch/cache-signature-fragments.patch {origin_patch}" in text
+    origin_verify = 'python /tmp/comfy-cache-patch/verify_origin_middleware.py "${ROOT}/server.py"'
+    assert text.index(origin_verify) > positions[-1]
 
 
 def test_cuda_dockerfile_preserves_system_comfy_cli_and_model_manager() -> None:

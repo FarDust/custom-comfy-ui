@@ -4,6 +4,8 @@
 
 ### Container fixes
 
+- Avoid redundant DNS lookups when the origin middleware has already normalized a request to equal host and origin authorities. Both images verify the existing origin decisions during the build.
+
 - Reduce allocation and garbage collection during expanded graph cache signature generation. Both images verify this patch against the pinned upstream source during the build.
 - Include ComfyUI-Manager 3.39.2 dependencies in both images and verify they load when imported by a mounted custom node.
 
