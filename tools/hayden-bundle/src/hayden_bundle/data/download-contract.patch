@@ -1,12 +1,14 @@
 --- a/py/download.py
 +++ b/py/download.py
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,7 @@
  import os
 +import re
++from hashlib import file_digest, sha256
++from pathlib import Path
  import uuid
  import time
  import requests
-@@ -326,7 +327,8 @@
+@@ -326,7 +329,8 @@
  
          try:
              preview_file = task_data.pop("previewFile", None)
@@ -16,57 +18,188 @@
              self.set_task_content(task_id, task_data)
              task_status = TaskStatus(
                  taskId=task_id,
-@@ -481,12 +483,15 @@
+@@ -441,6 +445,19 @@
+             Restore the model information from the task file
+             and move the model file to the target directory.
+             """
++            sha256_values = {
++                value
++                for name, value in (task_content.hashes or {}).items()
++                if name.casefold() == "sha256"
++            }
++            if sha256_values:
++                expected = next(iter(sha256_values))
++                if len(sha256_values) != 1 or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
++                    raise RuntimeError("Download task reported an invalid SHA-256")
++                with open(download_tmp_file, "rb") as downloaded_file:
++                    if file_digest(downloaded_file, "sha256").hexdigest() != expected.lower():
++                        raise RuntimeError("Downloaded file does not match the expected SHA-256")
++            validator_path.unlink(missing_ok=True)
+             model_type = task_content.type
+             path_index = task_content.pathIndex
+             fullname = task_content.fullname
+@@ -481,69 +498,108 @@
          download_path = utils.get_download_path()
          download_tmp_file = utils.join_path(download_path, f"{task_id}.download")
  
 -        downloaded_size = 0
 -        if os.path.isfile(download_tmp_file):
 -            downloaded_size = os.path.getsize(download_tmp_file)
-+        file_mode = "ab"
-+        total_size = task_content.sizeBytes
+-            headers["Range"] = f"bytes={downloaded_size}-"
+-
++        def strong_etag(value):
++            return re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value)
++
++        validator_path = Path(download_tmp_file).with_suffix(".etag")
++        source_key = sha256(model_url.encode("utf-8")).hexdigest()
 +        downloaded_size = os.path.getsize(download_tmp_file) if os.path.isfile(download_tmp_file) else 0
-+        if total_size > 0 and downloaded_size > total_size:
-+            downloaded_size = 0
-+            file_mode = "wb"
-+        if downloaded_size > 0:
-             headers["Range"] = f"bytes={downloaded_size}-"
- 
--        total_size = task_content.sizeBytes
- 
-         if total_size > 0 and downloaded_size == total_size:
-             await download_complete()
-@@ -521,15 +526,30 @@
-         # When parsing model information from HuggingFace API,
-         # the file size was not found and needs to be obtained from the response header.
-         # Fixed issue #169. Some model information from Civitai, providing the wrong file size
+         total_size = task_content.sizeBytes
+-
+-        if total_size > 0 and downloaded_size == total_size:
+-            await download_complete()
+-            return
+-
+-        last_update_time = time.time()
+-        last_downloaded_size = downloaded_size
+-
+-        response = requests.get(
++        validator = ""
++        if downloaded_size and (not total_size or downloaded_size < total_size):
++            try:
++                stored_source, _, stored_tag = validator_path.read_text(encoding="utf-8").partition("\n")
++            except (FileNotFoundError, UnicodeDecodeError):
++                pass
++            else:
++                if stored_source == source_key and strong_etag(stored_tag):
++                    validator = stored_tag
++
++        request_headers = {**headers, "Accept-Encoding": "identity"}
++        if validator:
++            request_headers["Range"] = f"bytes={downloaded_size}-"
++            request_headers["If-Range"] = validator
++
++        with requests.get(
+             url=model_url,
+-            headers=headers,
++            headers=request_headers,
+             stream=True,
+             allow_redirects=True,
+-        )
+-
+-        if response.status_code not in (200, 206):
+-            raise RuntimeError(f"Failed to download {task_content.fullname}, status code: {response.status_code}")
+-
+-        # Some models require logging in before they can be downloaded.
+-        # If no token is carried, it will be redirected to the login page.
+-        content_type = response.headers.get("content-type")
+-        if content_type and content_type.startswith("text/html"):
+-            # TODO More checks
+-            # In addition to requiring login to download, there may be other restrictions.
+-            # The currently one situation is early access??? issues#43
+-            # Due to the lack of test data, let’s put it aside for now.
+-            # If it cannot be downloaded, a redirect will definitely occur.
+-            # Maybe consider getting the redirect url from response.history to make a judgment.
+-            # Here we also need to consider how different websites are processed.
+-            raise RuntimeError(f"{task_content.fullname} needs to be logged in to download. Please set the API-Key first.")
+-
+-        # When parsing model information from HuggingFace API,
+-        # the file size was not found and needs to be obtained from the response header.
+-        # Fixed issue #169. Some model information from Civitai, providing the wrong file size
 -        response_total_size = float(response.headers.get("content-length", 0))
 -        if total_size == 0 or total_size != response_total_size:
-+        if response.status_code == 206:
-+            content_range = response.headers.get("content-range", "")
-+            bounds = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
-+            if not bounds or int(bounds[1]) != downloaded_size or int(bounds[2]) < downloaded_size:
-+                raise RuntimeError("Download response does not match the requested range")
-+            response_total_size = total_size if bounds[3] == "*" else int(bounds[3])
-+            if response_total_size and int(bounds[2]) >= response_total_size:
-+                raise RuntimeError("Download response exceeds the complete file size")
-+        else:
-+            response_total_size = float(response.headers.get("content-length", 0))
-+            if downloaded_size > 0:
-+                file_mode = "wb"
-+                downloaded_size = 0
-+                last_update_time = time.time()
-+                last_downloaded_size = 0
-+
-+        if response_total_size > 0 and total_size != response_total_size:
-             total_size = response_total_size
-             task_content.sizeBytes = total_size
-             task_status.totalSize = total_size
-             self.set_task_content(task_id, task_content)
-             await utils.send_json("update_download_task", task_content.to_dict())
- 
+-            total_size = response_total_size
+-            task_content.sizeBytes = total_size
+-            task_status.totalSize = total_size
+-            self.set_task_content(task_id, task_content)
+-            await utils.send_json("update_download_task", task_content.to_dict())
+-
 -        with open(download_tmp_file, "ab") as f:
-+        with open(download_tmp_file, file_mode) as f:
-             for chunk in response.iter_content(chunk_size=8192):
-                 if task_status.status == "pause":
-                     break
+-            for chunk in response.iter_content(chunk_size=8192):
+-                if task_status.status == "pause":
+-                    break
+-
+-                f.write(chunk)
+-                downloaded_size += len(chunk)
+-
+-                if time.time() - last_update_time >= interval:
+-                    await update_progress()
++        ) as response:
++            if response.status_code not in (200, 206):
++                raise RuntimeError(f"Failed to download {task_content.fullname}, status code: {response.status_code}")
++
++            content_type = response.headers.get("content-type", "")
++            if content_type.startswith("text/html"):
++                raise RuntimeError(f"{task_content.fullname} needs to be logged in to download. Please set the API-Key first.")
++            if response.headers.get("content-encoding", "identity").lower() != "identity":
++                raise RuntimeError("Download response used an unexpected content encoding")
++
++            declared_size = response.headers.get("content-length")
++            if declared_size is not None and not re.fullmatch(r"[0-9]+", declared_size):
++                raise RuntimeError("Download response reported an invalid Content-Length")
++            content_length = int(declared_size) if declared_size is not None else None
++            response_tag = response.headers.get("etag", "")
++            if response.status_code == 206:
++                if not validator or response_tag != validator:
++                    raise RuntimeError("Download response did not match the partial file's strong ETag")
++                bounds = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", response.headers.get("content-range", ""))
++                if not bounds or int(bounds[1]) != downloaded_size or int(bounds[2]) < downloaded_size:
++                    raise RuntimeError("Download response does not match the requested range")
++                last_byte = int(bounds[2])
++                response_total = total_size if bounds[3] == "*" else int(bounds[3])
++                if total_size and total_size != response_total:
++                    raise RuntimeError("Download response changed the complete file size")
++                if last_byte >= response_total and (response_total or bounds[3] != "*"):
++                    raise RuntimeError("Download response exceeds the complete file size")
++                expected_bytes = last_byte - downloaded_size + 1
++                if content_length is not None and content_length != expected_bytes:
++                    raise RuntimeError("Download response Content-Length does not match Content-Range")
++                file_mode = "ab"
++            else:
++                downloaded_size = 0
++                response_total = content_length or 0
++                expected_bytes = content_length
++                file_mode = "wb"
++
++            if task_status.status == "pause":
++                return
++            last_update_time = time.time()
++            last_downloaded_size = downloaded_size
++            initial_size = downloaded_size
++            response_bytes = 0
++            with open(download_tmp_file, file_mode) as f:
++                if file_mode == "wb":
++                    # Change the validator only after truncating the old representation.
++                    validator_path.unlink(missing_ok=True)
++                    if strong_etag(response_tag):
++                        validator_path.write_text(f"{source_key}\n{response_tag}", encoding="utf-8", newline="\n")
++                if total_size != response_total:
++                    total_size = response_total
++                    task_content.sizeBytes = total_size
++                    task_status.totalSize = total_size
++                    self.set_task_content(task_id, task_content)
++                    await utils.send_json("update_download_task", task_content.to_dict())
++
++                for chunk in response.iter_content(chunk_size=8192):
++                    if task_status.status == "pause":
++                        break
++                    response_bytes += len(chunk)
++                    if expected_bytes is not None and response_bytes > expected_bytes:
++                        f.truncate(initial_size)
++                        raise RuntimeError("Download response exceeded its declared byte span")
++                    f.write(chunk)
++                    downloaded_size += len(chunk)
++
++                    if time.time() - last_update_time >= interval:
++                        await update_progress()
++                if task_status.status != "pause" and expected_bytes is not None and response_bytes != expected_bytes:
++                    f.truncate(initial_size)
++                    raise RuntimeError("Download response did not fill its declared byte span")
+ 
+         await update_progress()
+-
+-        if total_size > 0 and downloaded_size == total_size:
++        if task_status.status != "pause" and total_size > 0 and downloaded_size == total_size:
+             await download_complete()
+         else:
+             task_status.status = "pause"
+             await utils.send_json("update_download_task", task_status.to_dict())

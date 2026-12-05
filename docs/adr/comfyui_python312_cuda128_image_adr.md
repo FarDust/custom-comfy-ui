@@ -71,8 +71,11 @@ Three operational requirements drove this upgrade:
      --locked hayden-bundle <new-staging-directory>`. The staging tool checks
      both archive hashes and applies the local compatibility patch.
      An absent or blank optional preview skips retrieval and preserves task
-     creation. Resumed downloads validate partial response ranges and replace
-     the partial bytes on a full HTTP 200 response.
+     creation. Interrupted downloads require a strong ETag bound to the
+     original URL to reuse their partial file. HTTP 206 responses must match
+     that validator and the requested byte span. A full HTTP 200 response
+     replaces the partial file. Verify a supplied SHA-256 before publishing
+     the completed file to the model picker.
      During controlled rollout, update only code and public frontend assets in
      the persistent addon directory. Keep existing provider settings and task
      files in place. Verify the task route, frontend extension and completion
