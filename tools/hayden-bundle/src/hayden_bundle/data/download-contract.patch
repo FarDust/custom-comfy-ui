@@ -1,7 +1,8 @@
 --- a/py/download.py
 +++ b/py/download.py
-@@ -1,4 +1,9 @@
+@@ -1,4 +1,10 @@
  import os
++import json
 +import re
 +from contextlib import ExitStack
 +from hashlib import file_digest, sha256
@@ -10,7 +11,124 @@
  import uuid
  import time
  import requests
-@@ -326,7 +331,8 @@
+@@ -17,6 +23,43 @@
+ from . import utils
+ from . import thread
+ 
++
++def normalize_hashes(value: object) -> dict[str, str]:
++    def unique_hashes(pairs: list[tuple[str, object]]) -> dict[str, object]:
++        result = {}
++        for name, digest in pairs:
++            if name in result:
++                raise ValueError("Download hashes contain duplicate names")
++            result[name] = digest
++        return result
++
++    if isinstance(value, str):
++        # FormData serializes missing provider metadata as null or undefined.
++        if value.strip() == "undefined":
++            return {}
++        try:
++            value = json.loads(value, object_pairs_hook=unique_hashes)
++        except json.JSONDecodeError as error:
++            raise ValueError("Download hashes must be a JSON object") from error
++    if value is None:
++        return {}
++
++    if not isinstance(value, dict):
++        raise ValueError("Download hashes must be an object")
++
++    normalized = {}
++    for name, digest in value.items():
++        if not isinstance(name, str) or not isinstance(digest, str):
++            raise ValueError("Download hash names and values must be strings")
++        if name.casefold() == "sha256":
++            name = "SHA256"
++            if name in normalized:
++                raise ValueError("Download hashes contain duplicate SHA-256 values")
++            if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
++                raise ValueError("Download task reported an invalid SHA-256")
++        normalized[name] = digest
++    return normalized
++
+ 
+ @dataclass
+ class TaskStatus:
+@@ -70,7 +113,7 @@
+     downloadPlatform: str
+     downloadUrl: str
+     sizeBytes: float
+-    hashes: Optional[dict[str, str]] = None
++    hashes: dict[str, str] | str | None
+ 
+     def __init__(self, **kwargs):
+         self.type = kwargs.get("type", None)
+@@ -185,6 +228,8 @@
+                 if status == "pause":
+                     await self.pause_model_download_task(task_id)
+                 elif status == "resume":
++                    # Validate persisted hashes before acknowledging the resume.
++                    self.get_task_content(task_id)
+                     await self.download_model(task_id, request)
+                 else:
+                     raise web.HTTPBadRequest(reason="Invalid status")
+@@ -222,12 +267,13 @@
+             - description: description.
+             - downloadPlatform: download platform.
+             - downloadUrl: download url.
+-            - hash: a JSON string containing the hash value of the downloaded model.
++            - hashes: an optional JSON object containing provider hash values.
+             """
+-            task_data = await request.post()
+-            task_data = dict(task_data)
++            form = await request.post()
+             try:
+-                task_id = await self.create_model_download_task(task_data, request)
++                if len(form.getall("hashes", [])) > 1:
++                    raise ValueError("Download form contains duplicate hashes fields")
++                task_id = await self.create_model_download_task(dict(form), request)
+                 return web.json_response({"success": True, "data": {"taskId": task_id}})
+             except Exception as e:
+                 error_msg = f"Create model download task failed: {str(e)}"
+@@ -245,20 +291,22 @@
+ 
+-    def get_task_content(self, task_id: str):
++    def get_task_content(self, task_id: str, *, validate_hashes: bool = True):
+         download_path = utils.get_download_path()
+         task_file = utils.join_path(download_path, f"{task_id}.task")
+         if not os.path.isfile(task_file):
+             raise RuntimeError(f"Task {task_id} not found")
+         task_content = utils.load_dict_pickle_file(task_file)
+-        if isinstance(task_content, TaskContent):
+-            return task_content
+-        return TaskContent(**task_content)
++        if not isinstance(task_content, TaskContent):
++            task_content = TaskContent(**task_content)
++        if validate_hashes:
++            task_content.hashes = normalize_hashes(vars(task_content).get("hashes"))
++        return task_content
+ 
+     def get_task_status(self, task_id: str):
+         task_status = self.download_model_task_status.get(task_id, None)
+ 
+         if task_status is None:
+             download_path = utils.get_download_path()
+-            task_content = self.get_task_content(task_id)
++            task_content = self.get_task_content(task_id, validate_hashes=False)
+             download_file = utils.join_path(download_path, f"{task_id}.download")
+             download_size = 0
+             if os.path.exists(download_file):
+@@ -307,6 +355,8 @@
+         """
+         Creates a download task for the given data.
+         """
++        if "hashes" in task_data:
++            task_data["hashes"] = normalize_hashes(task_data["hashes"])
+         model_type = task_data.get("type", None)
+         path_index = int(task_data.get("pathIndex", None))
+         fullname = task_data.get("fullname", None)
+@@ -326,7 +376,8 @@
  
          try:
              preview_file = task_data.pop("previewFile", None)
@@ -20,7 +138,7 @@
              self.set_task_content(task_id, task_data)
              task_status = TaskStatus(
                  taskId=task_id,
-@@ -441,6 +447,11 @@
+@@ -441,6 +492,11 @@
              Restore the model information from the task file
              and move the model file to the target directory.
              """
@@ -32,7 +150,7 @@
              model_type = task_content.type
              path_index = task_content.pathIndex
              fullname = task_content.fullname
-@@ -481,69 +492,138 @@
+@@ -481,69 +537,127 @@
          download_path = utils.get_download_path()
          download_tmp_file = utils.join_path(download_path, f"{task_id}.download")
  
@@ -48,18 +166,7 @@
 +            # Requests supplies the prepared URL, including any effective query.
 +            return sha256(urldefrag(url).url.encode("utf-8")).hexdigest()
 +
-+        sha256_values = {
-+            value
-+            for name, value in (task_content.hashes or {}).items()
-+            if name.casefold() == "sha256"
-+        }
-+        expected_digest = next(iter(sha256_values), None)
-+        if sha256_values and (
-+            len(sha256_values) != 1
-+            or not isinstance(expected_digest, str)
-+            or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_digest)
-+        ):
-+            raise RuntimeError("Download task reported an invalid SHA-256")
++        expected_digest = task_content.hashes.get("SHA256")
 +
 +        validator_path = Path(download_tmp_file).with_suffix(".etag")
 +        source_key = resource_id(model_url)
