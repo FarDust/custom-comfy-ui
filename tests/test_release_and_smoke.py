@@ -413,3 +413,26 @@ def test_smoke_cleanup_timeout_preserves_primary_error_and_launch_timeout_cleans
     assert len(removed) == 1 and removed[0].startswith("comfyui-smoke-")
     assert "timed out" in str(excinfo.value).lower()
     assert "Container cleanup raised TimeoutExpired" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("asset_status", "extension_payload", "error"),
+    [
+        (404, [], None),
+        (401, [], "hide the gallery endpoint"),
+        (404, [smoke.GALLERY_SCRIPT_PATH], "omit the gallery"),
+    ],
+)
+def test_smoke_gallery_is_absent_in_the_default_image(asset_status, extension_payload, error) -> None:
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        if request.url.path == smoke.GALLERY_ASSET_LIST:
+            return httpx.Response(asset_status)
+        assert request.url.path == "/extensions"
+        return httpx.Response(200, json=extension_payload)
+
+    with httpx.Client(transport=httpx.MockTransport(dispatch)) as client:
+        if error is None:
+            smoke.verify_gallery_default_dark(client, "http://example.invalid")
+        else:
+            with pytest.raises(RuntimeError, match=error):
+                smoke.verify_gallery_default_dark(client, "http://example.invalid")

@@ -1,0 +1,11 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme) prefix(cog);
+@import "tailwindcss/utilities.css" layer(utilities) prefix(cog);
+
+@theme inline {
+  --color-gallery-panel: var(--comfy-menu-bg, #202124);
+  --color-gallery-text: var(--fg-color, #e8e8e8);
+  --color-gallery-muted: var(--descrip-text, #a7aaaf);
+  --color-gallery-border: var(--border-color, #494b50);
+  --color-gallery-focus: var(--p-primary-color, #8bb8ff);
+}

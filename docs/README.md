@@ -7,6 +7,12 @@
 | Python 3.12 + PyTorch 2.10.0 CUDA 12.8 image upgrade and build-only CI | [ADR: Python 3.12 and PyTorch 2.10.0 CUDA 12.8 ComfyUI image](adr/comfyui_python312_cuda128_image_adr.md) | [Dockerfile](../images/Dockerfile), [CUDA 12.8 Dockerfile](../images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile), [constraints](../config/constraints-cu128.txt), [workflows](../.github/workflows) | [image contract tests](../tests/test_image_contract.py), [smoke verifier](../scripts/verify_image_smoke.py) |
 | Gallery latency during graph expansion | [ADR: ComfyUI cache signatures](adr/comfyui_gallery_cache_adr.md) | [Pinned source patch](../images/patches/comfyui-v0.47.0/cache-signature-fragments.patch) | [Cache signature verification](../images/patches/comfyui-v0.47.0/verify_cache_signature.py) |
 
+## Output gallery
+
+| Topic | Document | Implementation | Tests |
+| --- | --- | --- | --- |
+| Owner-scoped historical output | [ADR: Scoped output gallery](adr/comfyui_scoped_output_gallery_adr.md) | [API and import guide](../tools/output-gallery/README.md) | [gallery verification](../tools/output-gallery/tests/test_gallery.py) |
+
 ## Inpainting
 
 | Topic | Document | Implementation | Tests |
