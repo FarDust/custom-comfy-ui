@@ -39,6 +39,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       --index-strategy unsafe-best-match \
       -c /tmp/constraints-cu128.txt \
       -r "${ROOT}/requirements.txt" \
+      -r "${ROOT}/manager_requirements.txt" \
       -r /tmp/requirements-mounted-manager.txt \
       av pyhocon sageattention diffusers bitsandbytes \
       omegaconf opencv-python-headless \
@@ -77,4 +78,4 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     PYTHONPATH="${ROOT}" \
     CLI_ARGS=""
 
-ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860"]
+ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860", "--enable-manager"]
