@@ -142,7 +142,10 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
     [
         ("fetch", "false 61 false", "node-version", "GLIBC_2.41 not found", "toolchain"),
         ("fetch", "false 64 false", "pnpm-fetch", "ERR_PNPM_FETCH_403", "registry-denied"),
-        ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_TARBALL", "offline-store"),
+        ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_TARBALL", "offline-tarball"),
+        ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_META", "offline-metadata"),
+        ("build", "false 66 false", "offline-install", "ERR_PNPM_UNEXPECTED_STORE", "unexpected-store"),
+        ("build", "false 69 false", "metadata-handoff", "no supported marker", "unclassified"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
         ("build", "false 137 true", "container-start-or-exit", "no supported marker", "unclassified"),
         ("fetch", "not an inspect receipt", "container-start-or-exit", "unexpected argument", "cli-argument"),
@@ -384,3 +387,82 @@ def test_verified_asset_decompression_rejects_bad_gzip_or_output_bounds(tmp_path
     assert bytes_written <= len(expected) + 1
     if case in {"overflow", "large-overflow"}:
         assert bytes_written == len(expected) + 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["public", "only-private", "later-invalid", "symlink", "file-cap", "byte-cap", "entry-cap", "copy-failure"],
+)
+def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    program = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    start = program.index("copy_public_metadata() (")
+    end = program.index("  mkdir /output/frontend", start)
+    handoff = program[start:end]
+    assert program.count("--cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/") == 2
+    assert "copy_public_metadata /fetch /output 16384 536870912 32768 || exit 69" in program
+
+    cache = tmp_path / "fetch" / "pnpm-cache"
+    version = cache / "v12"
+    target = tmp_path / "build"
+    target.mkdir()
+    paths = [version / kind / "https%3A+registry.npmjs.org"
+             for kind in ("metadata", "metadata-full", "metadata-full-filtered")]
+    for path in paths:
+        path.mkdir(parents=True)
+        if case != "only-private":
+            (path / "package.jsonl").write_bytes(b"{}\n")
+    for internal in (version / "metadata-private", version / "metadata" / "https%3A+other.example", cache / "dlx"):
+        internal.mkdir(parents=True)
+        (internal / "private.jsonl").write_bytes(b"private fixture\n")
+    (cache / "lockfile-verified.jsonl").write_bytes(b"verdict fixture\n")
+
+    file_limit, byte_limit, entry_limit = 10, 128, 12
+    if case == "later-invalid":
+        (paths[-1] / "script.sh").write_bytes(b"unexpected file\n")
+    shell_env = dict(os.environ)
+    if os.name == "nt":
+        shell_env["MSYS"] = "winsymlinks:sys"
+    if case == "symlink":
+        link = subprocess.run(
+            [bash, "--noprofile", "--norc", "-c", 'ln -s package.jsonl linked.jsonl && test -L linked.jsonl'],
+            capture_output=True, check=False, cwd=paths[0], env=shell_env, text=True, timeout=8,
+        )
+        if link.returncode != 0:
+            pytest.skip("Fixture shell cannot create a recognized symlink")
+    if case == "file-cap":
+        file_limit = 2
+    if case == "byte-cap":
+        byte_limit = 8
+    if case == "entry-cap":
+        entry_limit = 7
+        (paths[-1] / "empty-a" / "empty-b").mkdir(parents=True)
+
+    invocation = (
+        'copy_receipt="$PWD/copy-receipt"; reject_copy="$4"\n'
+        'cp() { printf "copy\\n" >> "$copy_receipt"; '
+        'case "$reject_copy:$*" in copy-failure:*metadata-full/*) return 1;; esac; command cp "$@"; }\n'
+        'copy_public_metadata "$PWD/fetch" "$PWD/build" "$1" "$2" "$3"'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", handoff + invocation, "metadata-fixture",
+         str(file_limit), str(byte_limit), str(entry_limit), case],
+        capture_output=True, check=False, cwd=tmp_path, env=shell_env, text=True, timeout=8,
+    )
+    kept = sorted(p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file())
+    expected = sorted((p / "package.jsonl").relative_to(tmp_path / "fetch").as_posix() for p in paths)
+    if case == "public":
+        assert result.returncode == 0, result.stderr
+        assert kept == expected
+        assert (tmp_path / "copy-receipt").read_text(encoding="utf-8").splitlines() == ["copy"] * 3
+    else:
+        assert result.returncode != 0, result.stderr
+        assert list(target.iterdir()) == []
+        receipt = tmp_path / "copy-receipt"
+        if case == "copy-failure":
+            assert receipt.read_text(encoding="utf-8").splitlines() == ["copy"] * 2
+        else:
+            assert not receipt.exists()
+    assert result.stdout == ""

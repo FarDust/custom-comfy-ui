@@ -256,6 +256,7 @@ runs:
             build:66) stage=offline-install ;;
             build:67) stage=vitest ;;
             build:68) stage=frontend-build ;;
+            build:69) stage=metadata-handoff ;;
             *) stage=container-start-or-exit ;;
           esac
           category="$(timeout 8 docker logs --tail 80 "$fixture" 2>&1 | LC_ALL=C awk '
@@ -263,7 +264,9 @@ runs:
             /ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_LOCKFILE|ERR_PNPM_NO_LOCKFILE/ { lock = 1 }
             /ERR_PNPM_.*INTEGRITY|ERR_PNPM_PATCH/ { integrity = 1 }
             /ERR_PNPM_FETCH_401|ERR_PNPM_FETCH_403/ { denied = 1 }
-            /ERR_PNPM_NO_OFFLINE_TARBALL|ERR_PNPM_NO_OFFLINE_META|ERR_PNPM_UNEXPECTED_STORE/ { offline_store = 1 }
+            /ERR_PNPM_NO_OFFLINE_TARBALL/ { offline_tarball = 1 }
+            /ERR_PNPM_NO_OFFLINE_META/ { offline_metadata = 1 }
+            /ERR_PNPM_UNEXPECTED_STORE/ { unexpected_store = 1 }
             /ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL|ELIFECYCLE|ERR_PNPM_IGNORED_BUILDS/ { lifecycle = 1 }
             /ERR_PNPM_FETCH_404|ERR_PNPM_NO_MATCHING_VERSION/ { missing = 1 }
             /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|error sending request/ { network = 1 }
@@ -275,7 +278,9 @@ runs:
               else if (lock) print "lockfile";
               else if (integrity) print "package-integrity-or-patch";
               else if (denied) print "registry-denied";
-              else if (offline_store) print "offline-store";
+              else if (offline_tarball) print "offline-tarball";
+              else if (offline_metadata) print "offline-metadata";
+              else if (unexpected_store) print "unexpected-store";
               else if (lifecycle) print "lifecycle";
               else if (missing) print "package-unavailable";
               else if (network) print "network";
@@ -285,7 +290,7 @@ runs:
               else print "unclassified";
             }' || true)"
           case "$category" in
-            cli-argument|lockfile|package-integrity-or-patch|registry-denied|offline-store|lifecycle|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
+            cli-argument|lockfile|package-integrity-or-patch|registry-denied|offline-tarball|offline-metadata|unexpected-store|lifecycle|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
             *) category=unavailable ;;
           esac
           printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s daemon_error=%s attach_stderr=%s\n' \
@@ -356,9 +361,69 @@ runs:
           test "$(pnpm --version)" = 12.23.0 || exit 62
           mkdir /output/frontend &&
             cp -a /input/. /output/frontend/ && cd /output/frontend || exit 63
-          pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store || exit 64
+          pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store             --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 64
         ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
         run_sandbox build none "$work/build-output" '
+          copy_public_metadata() (
+            cd "$1" || exit 1
+            target="$2"
+            file_limit="$3"
+            byte_limit="$4"
+            entry_limit="$5"
+            total_files=0 total_bytes=0 total_entries=0
+            for parent in pnpm-cache pnpm-cache/v12; do
+              [ -d "$parent" ] && [ ! -L "$parent" ] || exit 1
+            done
+            for kind in metadata metadata-full metadata-full-filtered; do
+              parent="pnpm-cache/v12/$kind"
+              mirror="$parent/https%3A+registry.npmjs.org"
+              if [ -L "$parent" ] || [ -L "$mirror" ]; then exit 1; fi
+              if [ -e "$parent" ] && [ ! -d "$parent" ]; then exit 1; fi
+              if [ ! -e "$mirror" ]; then continue; fi
+              [ -d "$mirror" ] || exit 1
+              inventory="$(
+                {
+                  find "$mirror" -type d -printf "dir\n" -o -type f -name "*.jsonl" -printf "%s\n" -o -printf "invalid\n" &&
+                    printf "complete\n"
+                } | LC_ALL=C awk -v file_limit="$(( file_limit - total_files ))" \
+                  -v byte_limit="$(( byte_limit - total_bytes ))" -v entry_limit="$(( entry_limit - total_entries ))" "
+                  \$0 == \"complete\" { complete = 1; next }
+                  { if (++entries > entry_limit) exit 1 }
+                  \$0 == \"dir\" { next }
+                  /^[0-9]+$/ {
+                    bytes += \$0;
+                    if (++files > file_limit || bytes > byte_limit) exit 1;
+                    next
+                  }
+                  { exit 1 }
+                  END {
+                    if (!complete) exit 1;
+                    printf \"%d %.0f %d\\n\", files, bytes, entries;
+                  }"
+              )" || exit 1
+              # The inventory contains only three decimal counters.
+              set -f
+              set -- $inventory
+              [ "$#" -eq 3 ] || exit 1
+              total_files=$(( total_files + $1 ))
+              total_bytes=$(( total_bytes + $2 ))
+              total_entries=$(( total_entries + $3 ))
+            done
+            [ "$total_files" -gt 0 ] || exit 1
+            [ ! -e "$target/pnpm-cache" ] && [ ! -L "$target/pnpm-cache" ] || exit 1
+
+            stage="$(mktemp -d "$target/.pnpm-cache.XXXXXXXX")" || exit 1
+            retire_metadata_stage() { rm -rf -- "$stage"; }
+            trap retire_metadata_stage 0
+            for kind in metadata metadata-full metadata-full-filtered; do
+              mirror="pnpm-cache/v12/$kind/https%3A+registry.npmjs.org"
+              if [ -d "$mirror" ]; then
+                cp -a --parents "$mirror" "$stage" || exit 1
+              fi
+            done
+            mv -T --no-clobber -- "$stage/pnpm-cache" "$target/pnpm-cache" || exit 1
+            [ ! -e "$stage/pnpm-cache" ]
+          )
           mkdir /output/frontend &&
             tar -xf /source.tar --no-same-owner --no-same-permissions -C /output/frontend &&
             test ! -e /output/frontend/node_modules && test ! -L /output/frontend/node_modules &&
@@ -372,7 +437,8 @@ runs:
             test "$(git hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB" &&
             test "$(git hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB" &&
             test -x "$FFMPEG_BIN" || exit 65
-          pnpm install --offline --frozen-lockfile --store-dir /output/store || exit 66
+          copy_public_metadata /fetch /output 16384 536870912 32768 || exit 69
+          pnpm install --offline --frozen-lockfile --store-dir /output/store             --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 66
           pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
             src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts || exit 67
           pnpm build || exit 68

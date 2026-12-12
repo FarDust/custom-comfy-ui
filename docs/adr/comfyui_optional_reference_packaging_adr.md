@@ -238,6 +238,15 @@ then rechecks the lock and workspace blobs before frozen offline install.
 Fetching never runs package lifecycle or pnpmfile scripts. The install keeps
 the upstream lifecycle settings inside the network-disabled container.
 
+The default pnpm metadata cache follows `HOME`, which is disposable in both
+containers. Give fetch and install the same dedicated cache path and transfer
+only the three public npm registry mirrors that pnpm 12.23.0 uses for abbreviated,
+full and filtered full packuments. Inventory all mirrors before copying regular
+JSONL files, with combined limits of 16,384 files, 512 MiB and 32,768 directory
+entries. Promote the cache only after staging succeeds. Preserve lockfile and release-age checks
+while excluding verification verdicts, private registries and executable caches.
+[Exact pnpm metadata cache implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/resolving-npm-resolver/src/fetch_full_metadata_cached.rs).
+
 The lock-pinned `ffmpeg-static@5.3.0` lifecycle expects an FFmpeg binary from
 release `b6.1.1`. The previous connected fetch performed that download.
 Prepare its pinned Linux x64 asset as data. Verify its compressed hash before
