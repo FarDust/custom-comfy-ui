@@ -1,0 +1,49 @@
+name: Protected mask CPU
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/protected-mask-node/**'
+      - 'scripts/verify_protected_mask_*.py'
+      - 'tests/test_protected_mask*.py'
+      - '.github/workflows/protected-mask-cpu.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: protected-mask-cpu-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-base-smoke:
+    # Public standard Linux runner. Ten-minute cap, USD 0.12 at the comparable
+    # 4-core list rate before the public-runner allowance. No retained artifacts.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.12.5'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Prepare the isolated verifier
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/protected-mask-docker
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$DOCKER_CONFIG"
+          uv run --script scripts/verify_protected_mask_hosted.py --help
+      - name: Verify the mounted predicate on the pinned base image
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/protected-mask-docker
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GITHUB_TOKEN" | env -u GITHUB_TOKEN uv run --offline --script scripts/verify_protected_mask_hosted.py
