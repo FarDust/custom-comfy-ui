@@ -254,99 +254,65 @@ try {
     await expect(picker).toBeVisible()
   }
 
-  const appModeLanding = page.getByTestId('coach-landing')
-  const appModeSpotlight = page.getByTestId('coach-overlay')
-  const otherDialogs = page
+  const returningUserSettings = {
+    'Comfy.TutorialCompleted': true,
+    'Comfy.OnboardingCoachmarks.Seen': ['appMode', 'firstRun']
+  }
+  const visibleDialogs = page
     .locator('dialog:modal, [role="dialog"], [aria-modal="true"], [data-reka-dialog-content][data-state="open"]')
-    .and(page.locator(':not([data-testid="coach-landing"])'))
     .filter({ visible: true })
+  const knownOnboardingSurfaces = ['coach-landing', 'coach-landing-overlay', 'coach-overlay', 'getting-started-blank']
 
-  async function requireNoUnrelatedDialog() {
-    if (await otherDialogs.count() || await appModeSpotlight.isVisible())
-      throw new Error('App Mode picker proof encountered an unexpected overlay')
+  async function prepareReturningUser() {
+    // Match the pinned upstream picker fixture using this carrier's own
+    // disposable user settings, through Core's regular loopback API.
+    const response = await page.request.post(origin + '/api/settings', {
+      data: returningUserSettings,
+      maxRedirects: 0
+    })
+    if (response.status() !== 200)
+      throw new Error('Could not initialize returning-user settings (HTTP ' + response.status() + ')')
+    for (const [key, expected] of Object.entries(returningUserSettings)) {
+      const stored = await page.request.get(origin + '/api/settings/' + encodeURIComponent(key), {
+        maxRedirects: 0
+      })
+      if (stored.status() !== 200)
+        throw new Error('Could not verify returning-user settings (HTTP ' + stored.status() + ')')
+      expect(await stored.json()).toEqual(expected)
+    }
+    console.log('App Mode returning-user settings verified in the disposable carrier')
   }
 
-  async function settleAppModeGuide(allowClose = true) {
-    const appModeArt = appModeLanding.locator('img[src="/assets/images/app-mode-landing.png"]')
-    const overlay = page.getByTestId('coach-landing-overlay')
-    const buttons = [stock.getByTestId('drop-zone-indicator'), picker]
-
-    async function measureWorkspace() {
-      const bodyBlocked = await page.evaluate(() => getComputedStyle(document.body).pointerEvents === 'none')
-      const hits = await Promise.all(buttons.map(inspectHitTarget))
-      return {
-        bodyBlocked,
-        pointerDisabled: hits.map((hit) => 'pointerEvents' in hit && hit.pointerEvents === 'none'),
-        hitTargets: hits.map((hit) =>
-          hit.hits?.some((point) => point.stack[0]?.insidePicker === true) ?? null
-        )
-      }
+  async function requireNoDialog() {
+    const dialogCount = await visibleDialogs.count()
+    const known = await Promise.all(knownOnboardingSurfaces.map(async (id) =>
+      await page.getByTestId(id).isVisible() ? id : null
+    ))
+    const visibleOnboarding = known.filter((id) => id !== null)
+    if (dialogCount || visibleOnboarding.length) {
+      console.error('App Mode modal evidence ' + JSON.stringify({ dialogCount, visibleOnboarding }))
+      throw new Error('Returning-user App Mode fixture encountered a visible dialog or tour')
     }
+  }
 
-    async function nextPaint() {
-      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
-    }
-
-    async function verifyInteractiveWorkspace() {
-      await expect.poll(async () => {
-        await requireNoUnrelatedDialog()
-        if (await appModeLanding.isVisible() || await overlay.isVisible()) return false
-        return (await measureWorkspace()).hitTargets.every((hit) => hit === true)
-      }).toBe(true)
-      await nextPaint()
-      await requireNoUnrelatedDialog()
-      await expect(appModeLanding).toBeHidden()
-      await expect(overlay).toBeHidden()
-      for (const button of buttons) await expect(button).toBeEnabled()
-      const restored = await measureWorkspace()
-      expect(restored.hitTargets).toEqual([true, true])
-      return restored
-    }
-
+  async function verifyReturningWorkspace() {
     await expect(page.getByTestId('linear-workflow-info')).toBeVisible()
     await expect(page.getByTestId('builder-widget-item')).toHaveCount(0)
-    async function readState() {
-      await requireNoUnrelatedDialog()
-      if (await appModeLanding.isVisible())
-        return await appModeArt.isVisible() ? 'app-mode-guide' : 'unexpected-overlay'
-      if (await overlay.isVisible()) return 'pending'
-      const current = await measureWorkspace()
-      return current.hitTargets.every((hit) => hit === true) ? 'unobstructed' : 'pending'
-    }
-    await expect.poll(async () => {
-      const state = await readState()
-      if (state !== 'unobstructed') return state
-      await nextPaint()
-      return readState()
-    }).not.toBe('pending')
-    const state = await readState()
-    if (state === 'unexpected-overlay')
-      throw new Error('App Mode picker proof encountered an unexpected overlay')
-    if (state === 'pending')
-      throw new Error('App Mode workspace remained blocked without its recognized guide')
-    if (state === 'unobstructed') {
-      const ready = await verifyInteractiveWorkspace()
-      console.log('App Mode guide evidence ' + JSON.stringify({ state, ...ready }))
-      return state
-    }
+    const buttons = [stock.getByTestId('drop-zone-indicator'), picker]
 
-    if (!allowClose) throw new Error('The App Mode guide reopened after dismissal')
-    await expect(overlay).toBeVisible()
-    const close = appModeLanding.getByRole('button', { name: 'Close', exact: true })
-    await expect(close).toBeVisible()
-    await expect(close).toBeEnabled()
-    await expect.poll(async () => (await measureWorkspace()).hitTargets).toEqual([false, false])
-    console.log('App Mode guide evidence ' + JSON.stringify({ state, ...(await measureWorkspace()) }))
-    await requireNoUnrelatedDialog()
-    await close.click()
-    await expect(appModeLanding).toBeHidden()
-    await expect(overlay).toBeHidden()
-    await requireNoUnrelatedDialog()
-    const restored = await verifyInteractiveWorkspace()
-    console.log('App Mode guide evidence ' + JSON.stringify({
-      state: 'closed-with-user-click', ...restored
-    }))
-    return 'closed-with-user-click'
+    async function measureTargets() {
+      await requireNoDialog()
+      const hits = await Promise.all(buttons.map(inspectHitTarget))
+      return hits.map((hit) =>
+        hit.hits?.some((point) => point.stack[0]?.insidePicker === true) ?? null
+      )
+    }
+    await expect.poll(measureTargets).toEqual([true, true])
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+    await requireNoDialog()
+    for (const button of buttons) await expect(button).toBeEnabled()
+    expect(await measureTargets()).toEqual([true, true])
+    console.log('App Mode returning-user workspace has two enabled, hit-tested pickers and no dialog')
   }
 
   const readChoice = (id = 1) => page.evaluate((nodeId) => {
@@ -383,7 +349,7 @@ try {
       expect(control.disabled).toBe(false)
       stage = 'click-and-filechooser'
       beforeClick = await inspectHitTarget(button)
-      await requireNoUnrelatedDialog()
+      await requireNoDialog()
       const [choose, clicked] = await Promise.allSettled([
         page.waitForEvent('filechooser'),
         button.click()
@@ -440,22 +406,23 @@ try {
     }
   }
 
+  await prepareReturningUser()
   await openApp(graph)
-  await settleAppModeGuide()
+  await verifyReturningWorkspace()
   await expect.poll(readChoice).toBe(empty)
   await expect(preview).toHaveCount(0)
   const baseWorked = await selectFile(3, 'stock')
   const referenceWorked = await selectFile(1, 'optional')
   expect({ baseWorked, referenceWorked }).toEqual({ baseWorked: true, referenceWorked: true })
 
-  await requireNoUnrelatedDialog()
+  await requireNoDialog()
   await field.getByRole('button', { name: 'Clear', exact: true }).click()
   await expect.poll(readChoice).toBe(empty)
   await expect(preview).toHaveCount(0)
   const saved = await page.evaluate(() => (window as AppWindow).app?.graph.serialize())
   if (!saved) throw new Error('The fixture could not be serialized after clearing')
   await openApp(saved)
-  expect(await settleAppModeGuide(false)).toBe('unobstructed')
+  await verifyReturningWorkspace()
   await expect(stock.getByTestId('drop-zone-media')).toBeVisible()
   await expect.poll(readChoice).toBe(empty)
   await expect(preview).toHaveCount(0)

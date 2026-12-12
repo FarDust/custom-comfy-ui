@@ -163,12 +163,13 @@ existing time limits. The Chromium witness checks the
 genuine stock and optional App Mode pickers with separate trusted clicks,
 file uploads and previews, optional clear, workflow serialization and reopen,
 and normal definition refresh. The hosted witness waits for the upstream
-loading overlay to clear before loading its graph. When the first-use App Mode
-guide appears, the witness checks for unrelated dialogs before using the visible
-Close button. It verifies dismissal, rechecks for unrelated dialogs, and
-requires both enabled pickers to receive pointer hits. The guide stays
-dismissed after reload. Its bounded diagnostics record control and event
-states without capturing files or page contents. The full private r4, which carries
+loading overlay to clear before loading its graph. It records and rechecks
+the two upstream returning-user onboarding settings through Core's loopback
+API in the disposable carrier. It rejects visible dialogs and requires both
+enabled pickers to receive pointer hits. Its bounded diagnostics record
+control and event states without capturing files or page contents.
+First-use onboarding dismissal is outside this returning-user witness.
+The full private r4, which carries
 editing prompts and model references, needs its own authorized qualification.
 
 [Workflow event semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows),
