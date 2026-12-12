@@ -1,9 +1,7 @@
 import asyncio
 import hashlib
-import os
 import runpy
 import sqlite3
-import subprocess
 import sys
 from datetime import UTC, datetime
 from io import BytesIO
@@ -14,6 +12,11 @@ import jwt
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from comfy_output_gallery.adapters.catalog_mount import CatalogStorageError
+from comfy_output_gallery.adapters.catalog_recovery import (
+    initialize_catalog,
+    migrate_catalog,
+)
 from comfy_output_gallery.adapters.http import (
     ASSET_PATH,
     PROXY_TOKEN_HEADER,
@@ -21,10 +24,12 @@ from comfy_output_gallery.adapters.http import (
     GalleryHttp,
 )
 from comfy_output_gallery.adapters.oidc import KeycloakIdentity
+from comfy_output_gallery.cli import app as gallery_cli
 from comfy_output_gallery.composition import CatalogSettings, open_gallery
 from comfy_output_gallery.domain import AssetUnavailable, ImportConflict, ImportManifest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from PIL import Image
+from typer.testing import CliRunner
 
 ISSUER = "https://keycloak.example.test/realms/test"
 AUDIENCE = "comfy-gallery"
@@ -83,37 +88,39 @@ def token_headers(token: str, profile: str = "spoofed") -> dict[str, str]:
 
 
 def test_restart_restores_attested_assets_and_rejects_cross_subject(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output = tmp_path / "output"
     first = write_image(output / "restored" / "earlier.png")
     second = write_image(output / "restored" / "later.png")
     other = write_image(output / "separate" / "other.png")
     write_image(output / "unowned" / "untagged.png")
-    settings = CatalogSettings(
-        output_root=output, database_path=tmp_path / "catalog.sqlite"
-    )
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(mode=0o700)
+    settings = CatalogSettings(output_root=output, database_path=catalog_dir / "catalog.sqlite")
     own_manifest = manifest(SUBJECT, first, second)
     manifest_path = tmp_path / "verified.json"
     manifest_path.write_text(own_manifest.model_dump_json(), encoding="utf-8")
-    ran = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from comfy_output_gallery.cli import app; app()",
-            "import-manifest",
-            str(manifest_path),
-        ],
+    initialize_catalog(settings.database_path, lambda: None)
+    monkeypatch.setattr(
+        "comfy_output_gallery.adapters.catalog_mount.read_mountinfo",
+        lambda: (
+            "31 1 0:5 / / rw - overlay overlay rw\n"
+            f"52 31 8:1 /fixture {catalog_dir.as_posix()} rw - ext4 /dev/test rw"
+        ),
+    )
+    ran = CliRunner().invoke(
+        gallery_cli, ["import-manifest", str(manifest_path)],
         env={
-            **os.environ,
             "COMFY_OUTPUT_GALLERY_OUTPUT_ROOT": str(output),
             "COMFY_OUTPUT_GALLERY_DATABASE_PATH": str(settings.database_path),
+            "COMFY_OUTPUT_GALLERY_CATALOG_MOUNT": str(catalog_dir),
+            "COMFY_OUTPUT_GALLERY_CATALOG_MOUNT_ROOT": "/fixture",
+            "COMFY_OUTPUT_GALLERY_CATALOG_MOUNT_SOURCE": "/dev/test",
+            "COMFY_OUTPUT_GALLERY_CATALOG_FILESYSTEM": "ext4",
         },
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=10,
     )
+    assert ran.exit_code == 0, ran.output
     assert "Registered 2 output files." in ran.stdout
     gallery = open_gallery(settings)
     assert gallery.import_manifest(own_manifest) == 0
@@ -234,9 +241,9 @@ def test_invalid_or_conflicting_backfill_is_atomic(tmp_path: Path) -> None:
     output = tmp_path / "output"
     original = write_image(output / "owner" / "original.png")
     another = write_image(output / "owner" / "another.png")
-    gallery = open_gallery(
-        CatalogSettings(output_root=output, database_path=tmp_path / "catalog.sqlite")
-    )
+    database_path = tmp_path / "catalog.sqlite"
+    initialize_catalog(database_path, lambda: None)
+    gallery = open_gallery(CatalogSettings(output_root=output, database_path=database_path))
     assert gallery.import_manifest(manifest(SUBJECT, original)) == 1
     with pytest.raises(ImportConflict):
         gallery.import_manifest(manifest(OTHER_SUBJECT, another, original))
@@ -276,10 +283,17 @@ def test_comfy_extension_mounts_only_when_enabled(
 
     output = tmp_path / "output"
     output.mkdir()
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(mode=0o700)
+    database_path = catalog_dir / "catalog.sqlite"
     settings = {
         "ENABLED": "true",
         "OUTPUT_ROOT": str(output),
-        "DATABASE_PATH": str(tmp_path / "catalog.sqlite"),
+        "DATABASE_PATH": str(database_path),
+        "CATALOG_MOUNT": str(catalog_dir),
+        "CATALOG_MOUNT_ROOT": "/fixture",
+        "CATALOG_MOUNT_SOURCE": "/dev/test",
+        "CATALOG_FILESYSTEM": "ext4",
         "ISSUER": ISSUER,
         "JWKS_URI": f"{ISSUER}/protocol/openid-connect/certs",
         "AUDIENCE": AUDIENCE,
@@ -296,6 +310,21 @@ def test_comfy_extension_mounts_only_when_enabled(
     web_directory.mkdir()
     for filename in ("scoped-output-gallery.js", "scoped-output-gallery.css"):
         (web_directory / filename).write_text("fixture", encoding="utf-8")
+    with pytest.raises(CatalogStorageError, match="mount"):
+        runpy.run_path(str(extension))
+    assert not database_path.exists()
+    monkeypatch.setattr(
+        "comfy_output_gallery.adapters.catalog_mount.read_mountinfo",
+        lambda: (
+            "31 1 0:5 / / rw - overlay overlay rw\n"
+            f"52 31 8:1 /fixture {catalog_dir.as_posix()} rw - ext4 /dev/test rw"
+        ),
+    )
+    with pytest.raises(CatalogStorageError, match="already be initialized"):
+        runpy.run_path(str(extension))
+    assert not database_path.exists()
+    assert list(app.router.routes()) == []
+    initialize_catalog(database_path, lambda: None)
     assert runpy.run_path(str(extension))["WEB_DIRECTORY"] == "web"
     assert {route.resource.canonical for route in app.router.routes()} == {
         ASSET_PATH,
@@ -303,15 +332,16 @@ def test_comfy_extension_mounts_only_when_enabled(
         f"{ASSET_PATH}/{{id}}/content",
         f"{ASSET_PATH}/{{id}}/thumbnail",
     }
-    assert (tmp_path / "catalog.sqlite").is_file()
+    assert database_path.is_file()
 
 
 def test_reimport_fills_legacy_thumbnail_and_preserves_asset_id(tmp_path: Path) -> None:
     output = tmp_path / "output"
     original = write_image(output / "owner" / "existing.png")
-    settings = CatalogSettings(
-        output_root=output, database_path=tmp_path / "catalog.sqlite"
-    )
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(mode=0o700)
+    settings = CatalogSettings(output_root=output, database_path=catalog_dir / "catalog.sqlite")
+    initialize_catalog(settings.database_path, lambda: None)
     gallery = open_gallery(settings)
     receipt = manifest(SUBJECT, original)
     assert gallery.import_manifest(receipt) == 1
@@ -319,7 +349,13 @@ def test_reimport_fills_legacy_thumbnail_and_preserves_asset_id(tmp_path: Path) 
     assert initial.has_thumbnail
     with sqlite3.connect(settings.database_path) as database:
         database.execute("DROP TABLE gallery_thumbnail")
+        database.execute("PRAGMA user_version=0")
 
+    before = settings.database_path.read_bytes()
+    with pytest.raises(CatalogStorageError, match="initialized schema version"):
+        open_gallery(settings)
+    assert settings.database_path.read_bytes() == before
+    migrate_catalog(settings.database_path, lambda: None)
     reopened = open_gallery(settings)
     old = reopened.list_assets(SUBJECT, 1, None)[0][0]
     assert old.id == initial.id

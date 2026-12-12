@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Saved outputs
+
+- Require an approved dedicated POSIX mount and an initialized catalog before enabling Saved outputs. Add explicit initialization, legacy migration with version-preserving rollback snapshots, checked SQLite backup and digest-bound restore without replacing an existing catalog.
+
 ### Container fixes
 
 - Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin. Run the protected-mask predicate against each locally built PR image.

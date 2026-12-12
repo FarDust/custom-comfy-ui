@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from comfy_output_gallery.adapters.catalog_recovery import initialize_catalog
 from comfy_output_gallery.adapters.http import (
     ASSET_PATH,
     PROXY_TOKEN_HEADER,
@@ -156,6 +157,7 @@ def open_gallery_after_creating_files(
         ]
         bob_file = rendered_file("bob", "bob-output.jpg", source)
     write_image(folder / "unowned" / "unassigned.png")
+    initialize_catalog(settings.database_path, lambda: None)
     gallery = open_gallery(settings)
     gallery.import_manifest(manifest(SUBJECT, *alice_files))
     gallery.import_manifest(manifest(OTHER_SUBJECT, bob_file))
