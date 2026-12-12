@@ -160,8 +160,11 @@ memory samples, and the owned container's terminal state and recent events
 before cleanup. The 4 GiB RAM, no additional swap and 256 PID limits match
 the stock protected-mask witness. Both native queue witnesses keep their
 existing time limits. The Chromium witness checks the
-genuine App picker, file upload and preview, clear, workflow serialization and
-reopen, and normal definition refresh. The full private r4, which carries
+genuine stock and optional App Mode pickers with separate trusted clicks,
+file uploads and previews, optional clear, workflow serialization and reopen,
+and normal definition refresh. The hosted witness waits for the upstream
+loading overlay to clear before loading its graph. Its bounded diagnostics
+record control and event states without capturing files or page contents. The full private r4, which carries
 editing prompts and model references, needs its own authorized qualification.
 
 [Workflow event semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows),
