@@ -228,6 +228,29 @@ this failure on both Ubuntu runners before the shell executed. Only fixed
 diagnostic categories leave the frontend containers.
 [Local logger configuration in Docker Engine 29.4.2](https://github.com/moby/moby/blob/d3298094ac5111e5d67517a252d291d27543e408/daemon/logger/local/config.go).
 
+### Offline dependency installation
+
+Use pnpm's content-addressed and virtual stores together. Fetch receives only
+the signed lock, workspace configuration and patch files. It places both stores
+at the same container paths used by the network-disabled build. The build
+extracts the signed source separately, copies only the store directories,
+then rechecks the lock and workspace blobs before frozen offline install.
+Fetching never runs package lifecycle or pnpmfile scripts. The install keeps
+the upstream lifecycle settings inside the network-disabled container.
+
+The lock-pinned `ffmpeg-static@5.3.0` lifecycle expects an FFmpeg binary from
+release `b6.1.1`. The previous connected fetch performed that download.
+Prepare its pinned Linux x64 asset as data. Verify its compressed hash before
+decompressing through a time and byte limit, then check the exact raw size and
+hash before making it executable. Expose it through the supported `FFMPEG_BIN` override
+in the offline build. This allows the installer to use the existing executable
+without attempting its download path. Keep this tool in the read-only build
+toolchain, outside the packaged frontend site. esbuild 0.28.2 and the Linux
+GNU oxide and oxc-resolver native packages remain covered by the signed
+pnpm lock and the same offline install.
+[Exact pnpm fetch implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/cli/src/cli_args/fetch.rs) ·
+[FFmpeg asset release](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1).
+
 ### Activation and rollback
 
 Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an

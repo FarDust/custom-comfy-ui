@@ -1,5 +1,7 @@
 """Portable checks for the App Mode qualification trust boundaries."""
 
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -140,6 +142,8 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
     [
         ("fetch", "false 61 false", "node-version", "GLIBC_2.41 not found", "toolchain"),
         ("fetch", "false 64 false", "pnpm-fetch", "ERR_PNPM_FETCH_403", "registry-denied"),
+        ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_TARBALL", "offline-store"),
+        ("build", "false 66 false", "offline-install", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
         ("build", "false 137 true", "container-start-or-exit", "no supported marker", "unclassified"),
         ("fetch", "not an inspect receipt", "container-start-or-exit", "unexpected argument", "cli-argument"),
     ],
@@ -307,3 +311,76 @@ def test_owned_container_rejects_invalid_or_unbounded_logger_settings(action, na
             timeout=8,
         )
         assert result.returncode == (0 if valid else 1), result.stderr
+
+
+def test_offline_install_reuses_virtual_store_at_identical_paths_and_verified_ffmpeg() -> None:
+    prepare = run_step("app-mode-prepare", "Prepare the approved public runner and toolchain")
+    sandbox = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    fetch, build = sandbox.split("run_sandbox build none", 1)
+    assert "ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz" in prepare
+    assert "--max-filesize 29354986" in prepare
+    assert "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa" in prepare
+    assert "e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99" in prepare
+    assert prepare.index('sha256sum --status -c -') < prepare.index('gzip -dc -- "$ffmpeg_archive"')
+    assert prepare.index('gzip -dc -- "$ffmpeg_archive"') < prepare.index('chmod 0555 "$ffmpeg"')
+    assert "curl " not in build and "gzip " not in build
+    assert fetch.index('cd /output/frontend') < fetch.index('pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile')
+    assert 'FFMPEG_BIN' not in fetch
+    assert 'cp -a --parents store frontend/node_modules /output' in build
+    assert 'test -f /fetch/frontend/node_modules/.modules.yaml' in build
+    assert 'test ! -L /fetch/frontend/node_modules' in build
+    before_install = build.split("pnpm install --offline --frozen-lockfile --store-dir /output/store", 1)[0]
+    assert 'test "$(git hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB"' in before_install
+    assert 'test "$(git hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB"' in before_install
+    assert 'test -x "$FFMPEG_BIN"' in before_install
+    assert '--env FFMPEG_BIN=/toolchain/ffmpeg/bin/ffmpeg' in build
+
+
+@pytest.mark.parametrize("case", ["valid", "overflow", "large-overflow", "truncated", "short", "wrong-digest"])
+def test_verified_asset_decompression_rejects_bad_gzip_or_output_bounds(tmp_path, case) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    prepare = run_step("app-mode-prepare", "Prepare the approved public runner and toolchain")
+    begin = prepare.index("if ! timeout --kill-after=2 30 gzip")
+    end = prepare.index('printf \'FRONTEND_FFMPEG_SHA=', begin)
+    script = prepare[begin:end]
+
+    expected = b"pinned fixture\n"
+    decoded = {
+        "valid": expected,
+        "overflow": expected + b"!",
+        "large-overflow": expected * 5000,
+        "truncated": expected,
+        "short": expected[:-1],
+        "wrong-digest": b"!" + expected[1:],
+    }[case]
+    archive = gzip.compress(decoded)
+    if case == "truncated":
+        archive = archive[:-3]
+    (tmp_path / "archive.gz").write_bytes(archive)
+    program = (
+        'set -euo pipefail\nffmpeg_archive=archive.gz\nffmpeg=asset\nffmpeg_bytes="$1"\nffmpeg_sha="$2"\n'
+        'rm() { command stat -c %s "$ffmpeg" > observed-bytes; command rm "$@"; }\n'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", program + script, "asset-fixture",
+         str(len(expected)), hashlib.sha256(expected).hexdigest()],
+        capture_output=True,
+        check=False,
+        cwd=tmp_path,
+        text=True,
+        timeout=8,
+    )
+    if case == "valid":
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "asset").read_bytes() == expected
+    else:
+        assert result.returncode == 1, result.stderr
+        assert "Pinned FFmpeg decompression or raw verification failed" in result.stderr
+        assert not (tmp_path / "asset").exists()
+    assert not (tmp_path / "archive.gz").exists()
+    bytes_written = int((tmp_path / "observed-bytes").read_text(encoding="utf-8"))
+    assert bytes_written <= len(expected) + 1
+    if case in {"overflow", "large-overflow"}:
+        assert bytes_written == len(expected) + 1

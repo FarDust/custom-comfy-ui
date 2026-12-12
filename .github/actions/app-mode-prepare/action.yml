@@ -21,6 +21,7 @@ runs:
         FRONTEND_TREE: 87f441fac51ef8520e7231b0701d43713f6a083e
         FRONTEND_PATCH_SHA: fa44b111498e9136f3ae46f035d9f3ab34cfdf3d71ae1e511598218074591d14
         FRONTEND_LOCK_BLOB: 271e6a8d73fc6cbb4ff1dda99b3e12d073aa358a
+        FRONTEND_WORKSPACE_BLOB: e0605eccc5eaa5fbcd95f1bcc99f9f292edcc4be
       run: |
         set -euo pipefail
         work="$(mktemp -d "$RUNNER_TEMP/comfy-app-mode.XXXXXXXX")"
@@ -28,6 +29,7 @@ runs:
           printf 'APP_QA_WORK=%s\n' "$work"
           printf 'FRONTEND_COMMIT=%s\nFRONTEND_TREE=%s\n' "$FRONTEND_COMMIT" "$FRONTEND_TREE"
           printf 'FRONTEND_PATCH_SHA=%s\nFRONTEND_LOCK_BLOB=%s\n' "$FRONTEND_PATCH_SHA" "$FRONTEND_LOCK_BLOB"
+          printf 'FRONTEND_WORKSPACE_BLOB=%s\n' "$FRONTEND_WORKSPACE_BLOB"
         } >> "$GITHUB_ENV"
         export GNUPGHOME="$work/gnupg"
         mkdir -m 700 "$GNUPGHOME"
@@ -52,6 +54,7 @@ runs:
         git -C "$work/frontend" apply --index --whitespace=error "$patch"
         test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
         test "$(git -C "$work/frontend" hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB"
+        test "$(git -C "$work/frontend" hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB"
 
     - name: Prepare the approved public runner and toolchain
       shell: bash
@@ -126,6 +129,30 @@ runs:
         exec "$bin_dir/node" "$package/bin/pnpm.mjs" "$@"
         PNPM
         chmod 755 "$work/toolchain/node/bin/pnpm"
+        # The lock pins ffmpeg-static@5.3.0, whose official b6.1.1 installer
+        # reuses FFMPEG_BIN when the file already exists. Prefetch data only.
+        ffmpeg="$work/toolchain/ffmpeg/bin/ffmpeg"
+        ffmpeg_archive="$work/toolchain/ffmpeg-linux-x64.gz"
+        mkdir -p "${ffmpeg%/*}"
+        ffmpeg_sha=e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99
+        curl --disable --fail --silent --show-error --proto '=https' --proto-redir '=https' \
+          --location --max-redirs 2 --max-time 90 --max-filesize 29354986 \
+          --output "$ffmpeg_archive" \
+          https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz
+        test "$(stat -c %s "$ffmpeg_archive")" = 29354986
+        printf '%s  %s\n' bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa \
+          "$ffmpeg_archive" | sha256sum --status -c -
+        ffmpeg_bytes=79826272
+        if ! timeout --kill-after=2 30 gzip -dc -- "$ffmpeg_archive" | head -c "$(( ffmpeg_bytes + 1 ))" >"$ffmpeg" ||
+           ! test "$(stat -c %s "$ffmpeg")" = "$ffmpeg_bytes" ||
+           ! printf '%s  %s\n' "$ffmpeg_sha" "$ffmpeg" | sha256sum --status -c -; then
+          rm -f -- "$ffmpeg" "$ffmpeg_archive"
+          echo 'Pinned FFmpeg decompression or raw verification failed' >&2
+          exit 1
+        fi
+        chmod 0555 "$ffmpeg"
+        rm -- "$ffmpeg_archive"
+        printf 'FRONTEND_FFMPEG_SHA=%s\n' "$ffmpeg_sha" >> "$GITHUB_ENV"
         # Browser dependencies come directly from the same signed lock and never
         # from the fetched frontend's writable installation or build output.
         browser_pkg() {
@@ -159,6 +186,7 @@ runs:
         git -C "$work/frontend" archive "$FRONTEND_TREE" -- pnpm-lock.yaml pnpm-workspace.yaml patches |
           tar -xf - --no-same-owner --no-same-permissions -C "$work/fetch-input"
         test "$(git hash-object "$work/fetch-input/pnpm-lock.yaml")" = "$FRONTEND_LOCK_BLOB"
+        test "$(git hash-object "$work/fetch-input/pnpm-workspace.yaml")" = "$FRONTEND_WORKSPACE_BLOB"
         git -C "$work/frontend" archive --output="$work/frontend.tar" "$FRONTEND_TREE"
 
         fixture=
@@ -235,6 +263,8 @@ runs:
             /ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_LOCKFILE|ERR_PNPM_NO_LOCKFILE/ { lock = 1 }
             /ERR_PNPM_.*INTEGRITY|ERR_PNPM_PATCH/ { integrity = 1 }
             /ERR_PNPM_FETCH_401|ERR_PNPM_FETCH_403/ { denied = 1 }
+            /ERR_PNPM_NO_OFFLINE_TARBALL|ERR_PNPM_NO_OFFLINE_META|ERR_PNPM_UNEXPECTED_STORE/ { offline_store = 1 }
+            /ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL|ELIFECYCLE|ERR_PNPM_IGNORED_BUILDS/ { lifecycle = 1 }
             /ERR_PNPM_FETCH_404|ERR_PNPM_NO_MATCHING_VERSION/ { missing = 1 }
             /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|error sending request/ { network = 1 }
             /ENOSPC|No space left on device/ { disk = 1 }
@@ -245,6 +275,8 @@ runs:
               else if (lock) print "lockfile";
               else if (integrity) print "package-integrity-or-patch";
               else if (denied) print "registry-denied";
+              else if (offline_store) print "offline-store";
+              else if (lifecycle) print "lifecycle";
               else if (missing) print "package-unavailable";
               else if (network) print "network";
               else if (disk) print "disk";
@@ -253,7 +285,7 @@ runs:
               else print "unclassified";
             }' || true)"
           case "$category" in
-            cli-argument|lockfile|package-integrity-or-patch|registry-denied|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
+            cli-argument|lockfile|package-integrity-or-patch|registry-denied|offline-store|lifecycle|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
             *) category=unavailable ;;
           esac
           printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s daemon_error=%s attach_stderr=%s\n' \
@@ -322,18 +354,31 @@ runs:
         run_sandbox fetch bridge "$work/fetch-output" '
           test "$(node --version)" = v26.8.2 || exit 61
           test "$(pnpm --version)" = 12.23.0 || exit 62
-          cp -a /input/. /output/ && cd /output || exit 63
+          mkdir /output/frontend &&
+            cp -a /input/. /output/frontend/ && cd /output/frontend || exit 63
           pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store || exit 64
         ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
         run_sandbox build none "$work/build-output" '
-          mkdir /output/frontend /output/store &&
+          mkdir /output/frontend &&
             tar -xf /source.tar --no-same-owner --no-same-permissions -C /output/frontend &&
-            cp -a /fetch/store/. /output/store/ && cd /output/frontend || exit 65
+            test ! -e /output/frontend/node_modules && test ! -L /output/frontend/node_modules &&
+            test -d /fetch/store && test ! -L /fetch/store &&
+            test -d /fetch/frontend && test ! -L /fetch/frontend &&
+            test -d /fetch/frontend/node_modules && test ! -L /fetch/frontend/node_modules &&
+            test -d /fetch/frontend/node_modules/.pnpm && test ! -L /fetch/frontend/node_modules/.pnpm &&
+            test -f /fetch/frontend/node_modules/.modules.yaml && test ! -L /fetch/frontend/node_modules/.modules.yaml &&
+            cd /fetch && cp -a --parents store frontend/node_modules /output &&
+            cd /output/frontend &&
+            test "$(git hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB" &&
+            test "$(git hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB" &&
+            test -x "$FFMPEG_BIN" || exit 65
           pnpm install --offline --frozen-lockfile --store-dir /output/store || exit 66
           pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
             src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts || exit 67
           pnpm build || exit 68
-        ' --mount "type=bind,source=$work/frontend.tar,target=/source.tar,readonly" \
+        ' --env FFMPEG_BIN=/toolchain/ffmpeg/bin/ffmpeg \
+          --env "FRONTEND_LOCK_BLOB=$FRONTEND_LOCK_BLOB" --env "FRONTEND_WORKSPACE_BLOB=$FRONTEND_WORKSPACE_BLOB" \
+          --mount "type=bind,source=$work/frontend.tar,target=/source.tar,readonly" \
           --mount "type=bind,source=$work/fetch-output,target=/fetch,readonly"
         test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
         git -C "$work/frontend" diff --exit-code
@@ -356,9 +401,9 @@ runs:
         cp tools/optional-reference-node/comfy_extension/__init__.py "$packet/nodes/optional_reference.py"
         cp tools/protected-mask-node/comfy_extension/__init__.py "$packet/nodes/protected_mask.py"
         jq -n --arg commit "$FRONTEND_COMMIT" --arg tree "$FRONTEND_TREE" \
-          --arg patch "$FRONTEND_PATCH_SHA" --arg lock "$FRONTEND_LOCK_BLOB" \
+          --arg patch "$FRONTEND_PATCH_SHA" --arg lock "$FRONTEND_LOCK_BLOB" --arg workspace "$FRONTEND_WORKSPACE_BLOB" --arg ffmpeg "$FRONTEND_FFMPEG_SHA" \
           '{upstream:"Comfy-Org/ComfyUI_frontend",commit:$commit,tree:$tree,patch_sha256:$patch,
-            lock_blob:$lock,node:"26.8.2",pnpm:"12.23.0",command:"pnpm build",
+            lock_blob:$lock,workspace_blob:$workspace,ffmpeg_sha256:$ffmpeg,node:"26.8.2",pnpm:"12.23.0",command:"pnpm build",
             distribution:"localhost",production_config:true,minification:true}' > "$packet/frontend/provenance.json"
         (
           cd "$packet/frontend"
