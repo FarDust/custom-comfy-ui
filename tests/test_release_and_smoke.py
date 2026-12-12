@@ -304,11 +304,12 @@ def test_wan_registry_fixture_requires_exact_archive(
 @pytest.mark.parametrize(
     ("version", "features", "legacy_status", "failure"),
     [
-        ("V4.5", {"supports_csrf_post": True}, 404, None),
+        ("V4.6", {"supports_csrf_post": True}, 404, None),
+        ("V4.5", {"supports_csrf_post": True}, 404, "Expected Manager"),
         ("V3.39.2", {"supports_csrf_post": True}, 404, "Expected Manager"),
-        ("V4.5", {}, 404, "Missing or malformed Manager frontend capability"),
-        ("V4.5", {"supports_csrf_post": False}, 404, "supports_csrf_post is disabled"),
-        ("V4.5", {"supports_csrf_post": True}, 200, "Mounted legacy Manager fixture must be skipped"),
+        ("V4.6", {}, 404, "Missing or malformed Manager frontend capability"),
+        ("V4.6", {"supports_csrf_post": False}, 404, "supports_csrf_post is disabled"),
+        ("V4.6", {"supports_csrf_post": True}, 200, "Mounted legacy Manager fixture must be skipped"),
     ],
 )
 def test_manager_api_requires_v4_ui_and_suppresses_mounted_legacy(
@@ -327,7 +328,7 @@ def test_manager_api_requires_v4_ui_and_suppresses_mounted_legacy(
             with pytest.raises(RuntimeError, match=failure):
                 smoke.verify_manager_api(client, "http://example.test")
         else:
-            assert smoke.verify_manager_api(client, "http://example.test") == "V4.5"
+            assert smoke.verify_manager_api(client, "http://example.test") == "V4.6"
 
 
 @pytest.mark.parametrize(

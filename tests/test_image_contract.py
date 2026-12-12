@@ -22,7 +22,7 @@ EXPECTED_UV_IMAGE = (
     "ghcr.io/astral-sh/uv:0.12.5@"
     "sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1"
 )
-EXPECTED_COMFYUI_COMMIT = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
+EXPECTED_COMFYUI_COMMIT = "96489a738aa2b10cf8505d63348543d5d9e0595a"
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
@@ -31,7 +31,7 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert EXPECTED_BASE in text
     assert EXPECTED_UV_IMAGE in text
     assert f"ARG COMFYUI_COMMIT={EXPECTED_COMFYUI_COMMIT}" in text
-    assert "ARG COMFYUI_TAG=v0.47.0" in text
+    assert "ARG COMFYUI_TAG=v0.48.0" in text
     assert "git checkout master" not in text
     assert "libgl1-mesa-glx" not in text, "Ubuntu 24.04 base requires libgl1, not libgl1-mesa-glx"
     assert "libgl1" in text
@@ -53,6 +53,10 @@ def test_dockerfile_pins_python312_cuda128_base_and_comfyui_commit(dockerfile: P
     assert "torch.__version__ == '2.10.0+cu128'" in text
     assert "torchvision.__version__ == '0.25.0+cu128'" in text
     assert "torchaudio.__version__ == '2.10.0+cu128'" in text
+    assert "version('comfyui-manager') == '4.6'" in text
+    assert "version('comfyui-frontend-package') == '1.61.13'" in text
+    assert "version('comfy-aimdo') == '0.6.2'" in text
+    assert "version('comfy-kitchen') == '0.2.43'" in text
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
@@ -69,7 +73,7 @@ def test_both_images_verify_the_cache_patch_after_upstream_revision(dockerfile: 
     positions = [text.index(step) for step in steps]
     assert positions == sorted(positions)
 
-    patch_dir = REPO_ROOT / "images" / "patches" / "comfyui-v0.47.0"
+    patch_dir = REPO_ROOT / "images" / "patches" / "comfyui-v0.48.0"
     manifests = [
         dict(
             (filename, digest)

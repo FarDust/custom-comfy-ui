@@ -8,15 +8,16 @@
  import time
  import torch
  from typing import Sequence, Mapping, Dict
-@@ -9,6 +10,7 @@
+@@ -9,7 +10,8 @@
  from comfy.system_memory import virtual_memory_available
  from comfy_execution.graph import DynamicPrompt
+ from comfy_execution.utils import current_prompt_id
  from abc import ABC, abstractmethod
 +from contextvars import ContextVar
 
  import nodes
 
-@@ -80,6 +82,50 @@
+@@ -81,6 +83,50 @@
              self.keys[node_id] = (node_id, node["class_type"])
              self.subcache_keys[node_id] = (node_id, node["class_type"])
 
@@ -67,7 +68,7 @@
  class CacheKeySetInputSignature(CacheKeySet):
      def __init__(self, dynprompt, node_ids, is_changed_cache):
          super().__init__(dynprompt, node_ids, is_changed_cache)
-@@ -90,14 +136,20 @@
+@@ -91,14 +137,20 @@
          return False
 
      async def add_keys(self, node_ids):
@@ -96,7 +97,7 @@
 
      async def get_node_signature(self, dynprompt, node_id):
          signature = []
-@@ -105,7 +157,23 @@
+@@ -106,7 +158,23 @@
          signature.append(await self.get_immediate_node_signature(dynprompt, node_id, order_mapping))
          for ancestor_id in ancestors:
              signature.append(await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping))

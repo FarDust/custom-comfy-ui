@@ -6,7 +6,7 @@ Expanded graphs can calculate hundreds of cache keys in one worker thread. Rebui
 
 ## Decision
 
-Both image variants apply the same versioned patch to the pinned ComfyUI 0.47.0 source. The build checks the file digest before and after applying the patch and verifies cache behavior on CPU. When updating the upstream pin, re-evaluate whether the patch still applies or is needed.
+Both image variants apply the same versioned patch to the pinned ComfyUI 0.48.0 source. The original patch shipped with 0.47.0. The 0.48.0 rebase keeps its signature behavior and includes the new upstream import context. The build checks the file digest before and after applying the patch and verifies cache behavior on CPU. When updating the upstream pin, re-evaluate whether the patch still applies or is needed.
 
 The patch reuses immutable parts of cache signatures within one key-building batch. It caps the temporary index and uses the upstream conversion for values outside those limits. It preserves signature shape, provider hashes, input change callbacks and the normal Python garbage collector. The index releases its references when the batch finishes.
 

@@ -40,9 +40,9 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from rich.console import Console
 
-EXPECTED_COMFYUI_COMMIT: Final = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
-EXPECTED_COMFYUI_VERSION: Final = "0.47.0"
-EXPECTED_MANAGER_VERSION: Final = "V4.5"
+EXPECTED_COMFYUI_COMMIT: Final = "96489a738aa2b10cf8505d63348543d5d9e0595a"
+EXPECTED_COMFYUI_VERSION: Final = "0.48.0"
+EXPECTED_MANAGER_VERSION: Final = "V4.6"
 LEGACY_MANAGER_PING_PATH: Final = "/smoke_legacy_manager/ping"
 WAN_REGISTRY_VERSION: Final = "1.4.7"
 WAN_ARCHIVE_SHA256: Final = "50ccbf1d3cc63367c65193603b66b42d8ea74496834a2f9d8fdbbd333ef27fa6"

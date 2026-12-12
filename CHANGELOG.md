@@ -4,6 +4,8 @@
 
 ### Container fixes
 
+- Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin.
+
 - Avoid redundant DNS lookups when the origin middleware has already normalized a request to equal host and origin authorities. Both images verify the existing origin decisions during the build.
 
 - Reduce allocation and garbage collection during expanded graph cache signature generation. Both images verify this patch against the pinned upstream source during the build.
