@@ -500,12 +500,16 @@ def test_catalog_requires_private_ownership_and_accepts_its_own_sqlite_journals(
     assert unrelated.read_bytes() == b"unrelated file"
     surprise.unlink()
 
-    with closing(sqlite3.connect(db)) as database:
-        assert database.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with closing(sqlite3.connect(db)) as reader:
+        assert reader.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        # Pin a real WAL snapshot across the gallery writer's close.
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM gallery_asset").fetchone() == (0,)
         record = write_image(settings.output_root / "alice" / "wal.png")
         assert gallery.import_manifest(manifest(SUBJECT, record)) == 1
         assert db.with_name(db.name + "-wal").is_file()
         assert db.with_name(db.name + "-shm").is_file()
+        assert reader.execute("SELECT COUNT(*) FROM gallery_asset").fetchone() == (0,)
         assert gallery.list_assets(SUBJECT, 1, None)[1] == 1
 
 
