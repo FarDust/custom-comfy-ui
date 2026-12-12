@@ -100,10 +100,44 @@ jobs:
         dockerfiles=$(find images -name "Dockerfile" -type f | sort | jq -R -s -c 'split("\n")[:-1]')
         echo "files=$dockerfiles" >> "$GITHUB_OUTPUT"
 
-  build-pr-images:
+  # Budget: two standard runner jobs, each capped at four minutes; no artifacts.
+  app-mode-docker-probe:
     if: ${{ github.event_name == 'pull_request' }}
     needs: [contract-tests, discover-dockerfiles]
-    runs-on: ubuntu-latest
+    name: App Mode Docker probe (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 4
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+    - name: Checkout exact pull-request integration commit
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+        ref: ${{ github.sha }}
+
+    - name: Verify the probe checkout and runner OS
+      shell: bash
+      env:
+        EXPECTED_SHA: ${{ github.sha }}
+        EXPECTED_RUNNER: ${{ matrix.runner }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+        grep -Fxq "VERSION_ID=\"${EXPECTED_RUNNER#ubuntu-}\"" /etc/os-release
+        printf 'Comparison runner verified: %s\n' "$EXPECTED_RUNNER"
+
+    - name: Compare detached and attached startup
+      uses: ./.github/actions/app-mode-docker-probe
+
+  build-pr-images:
+    if: ${{ always() && github.event_name == 'pull_request' && needs.contract-tests.result == 'success' && needs.discover-dockerfiles.result == 'success' }}
+    needs: [contract-tests, discover-dockerfiles, app-mode-docker-probe]
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     permissions:
       contents: read
@@ -112,8 +146,21 @@ jobs:
       matrix:
         dockerfile: ${{ fromJSON(needs.discover-dockerfiles.outputs.dockerfiles) }}
     steps:
+    - name: Require both Docker startup probes before image qualification
+      shell: bash
+      env:
+        PROBE_RESULT: ${{ needs.app-mode-docker-probe.result }}
+      run: |
+        if [[ "$PROBE_RESULT" != success ]]; then
+          echo 'Docker startup comparison did not pass; image qualification cannot proceed' >&2
+          exit 1
+        fi
+
     - name: Checkout repository
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+        ref: ${{ github.sha }}
 
     - name: Reclaim runner disk space for local image load and smoke test
       shell: bash

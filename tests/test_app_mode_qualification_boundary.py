@@ -25,13 +25,20 @@ def test_prepare_capacity_is_measured_after_both_exact_images() -> None:
     toolchain = run_step(
         "app-mode-prepare", "Prepare the approved public runner and toolchain"
     )
-    assert re.search(r"mcr\.microsoft\.com/playwright@sha256:[a-f0-9]{64}", toolchain)
+    steps = action_steps("app-mode-docker-probe")
+    probe = steps[0]
+    assert probe["name"] == "Qualify Docker startup with the exact pinned toolchain"
+    commands = probe["run"]
+    assert re.search(r"mcr\.microsoft\.com/playwright@sha256:[a-f0-9]{64}", commands)
+    assert 'probe_command 150 docker pull --platform linux/amd64 "$toolchain"' in commands
+    assert 'timeout 240 docker pull --platform linux/amd64 "$toolchain"' in toolchain
     assert toolchain.index(
         'docker pull --platform linux/amd64 "$stock"'
     ) < toolchain.index("df -B1")
-    assert toolchain.index(
-        'docker pull --platform linux/amd64 "$toolchain"'
-    ) < toolchain.index("df -B1")
+    assert commands.index("probe_start detached") < commands.index("probe_start attached")
+    assert "$GITHUB_ENV" not in commands
+    assert "deadline=$(( SECONDS + 210 ))" in commands
+    assert "pnpm fetch" not in commands and "pnpm install" not in commands
     assert "root_free >=" in toolchain and "work_free >=" in toolchain
 
 
@@ -188,3 +195,73 @@ def test_start_error_classifier_emits_only_enum_for_a_bounded_sample(raw, catego
     )
     assert result.stdout == f"{category}\n"
     assert result.stderr == ""
+
+
+def test_docker_only_probe_keeps_product_sandbox_controls() -> None:
+    early = action_steps("app-mode-docker-probe")[0]["run"]
+    production = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    for commands in (early, production):
+        assert "--read-only --cgroupns private --no-healthcheck" in commands
+        assert "--cap-drop ALL --security-opt no-new-privileges" in commands
+        assert "--cpus 2 --memory 6g --memory-swap 6g --pids-limit 512" in commands
+        assert "--log-driver local --log-opt max-size=2m --log-opt max-file=1" in commands
+        assert "/tmp:rw,nosuid,nodev,size=512m" in commands
+        assert "--entrypoint /bin/sh" in commands
+    assert 'mkdir -p "$probe/toolchain/node/bin" "$probe/input" "$probe/output"' in early
+    assert 'docker start "${args[@]}" "$fixture" 2>&1 >/dev/null' in early
+    assert 'docker wait "$fixture" 2>/dev/null' in early
+    assert "daemon_layers=%s stderr_layers=%s" in early
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", "none"),
+        ("failed to create shim task: OCI runtime create failed: permission denied", "task,runtime,permission"),
+        ("failed to initialize logging driver: no such file or directory", "logging,missing"),
+        ("::error::sensitive", "unknown"),
+        ("x" * 16_384 + "\nfailed to create shim task", "unknown"),
+    ],
+)
+def test_startup_probe_records_fixed_layer_presence_without_raw_text(raw, expected) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = action_steps("app-mode-docker-probe")[0]["run"]
+    function = source[source.index("startup_layers() {"):source.index("probe_start() {")]
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", function + "startup_layers"],
+        input=raw, capture_output=True, check=True, text=True, timeout=8,
+    )
+    assert result.stdout == f"{expected}\n"
+    assert result.stderr == ""
+
+
+def test_pr_qualifies_both_runner_images_before_unchanged_native_gates() -> None:
+    path = ACTIONS.parent / "workflows" / "deploy-to-gcp.yml"
+    jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+    probe = jobs["app-mode-docker-probe"]
+    assert "github.event_name == 'pull_request'" in probe["if"]
+    assert probe["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"runner": ["ubuntu-24.04", "ubuntu-26.04"]},
+    }
+    assert probe["runs-on"] == "${{ matrix.runner }}"
+    assert probe["timeout-minutes"] == 4
+    assert probe["permissions"] == {"contents": "read"}
+    assert probe["steps"][0]["with"] == {
+        "persist-credentials": False,
+        "ref": "${{ github.sha }}",
+    }
+    assert probe["steps"][-1]["uses"] == "./.github/actions/app-mode-docker-probe"
+
+    build = jobs["build-pr-images"]
+    assert build["runs-on"] == "ubuntu-26.04"
+    assert "always()" in build["if"]
+    assert "app-mode-docker-probe" in build["needs"]
+    gate, checkout = build["steps"][:2]
+    assert gate["env"]["PROBE_RESULT"] == "${{ needs.app-mode-docker-probe.result }}"
+    assert "exit 1" in gate["run"]
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert any(step.get("uses") == "./.github/actions/app-mode-qualify" for step in build["steps"])
+    assert "app-mode-docker-probe" not in jobs["publish-branch-images"]["needs"]

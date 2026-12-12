@@ -145,7 +145,10 @@ def test_pr_workflow_grants_no_oidc_token_and_separates_publish() -> None:
     assert "id-token" not in deploy["permissions"]
 
     pr_job = deploy["jobs"]["build-pr-images"]
-    assert pr_job["if"] == "${{ github.event_name == 'pull_request' }}"
+    assert pr_job["if"] == (
+        "${{ always() && github.event_name == 'pull_request' && "
+        "needs.contract-tests.result == 'success' && needs.discover-dockerfiles.result == 'success' }}"
+    )
     assert pr_job["permissions"] == {"contents": "read"}
     assert "contract-tests" in pr_job["needs"]
     pr_build_step = next(s for s in pr_job["steps"] if s["name"] == "Build candidate Docker image without pushing")
