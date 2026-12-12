@@ -58,7 +58,7 @@ async function inspectHitTarget(button: Locator) {
         const allowedTags = ['html', 'body', 'button', 'div', 'span', 'input', 'dialog', 'canvas', 'img', 'svg', 'path']
         const allowedTestIds = [
           'app-loading-overlay', 'app-mode-widget-item', 'drop-zone-indicator',
-          'drop-zone-media', 'linear-widgets'
+          'drop-zone-media', 'linear-widgets', 'coach-landing', 'coach-landing-overlay'
         ]
         const testId = hit.getAttribute('data-testid')
         const pointerEvents = getComputedStyle(hit).pointerEvents
@@ -116,7 +116,7 @@ async function inspectHitTarget(button: Locator) {
 
 const browser = await chromium.launch()
 try {
-  const page = await browser.newPage({ serviceWorkers: 'block' })
+  const page = await browser.newPage({ serviceWorkers: 'block', locale: 'en-US' })
   await page.addInitScript(() => {
     const appWindow = window as AppWindow
     const state: PickerEvent[] = []
@@ -254,6 +254,101 @@ try {
     await expect(picker).toBeVisible()
   }
 
+  const appModeLanding = page.getByTestId('coach-landing')
+  const appModeSpotlight = page.getByTestId('coach-overlay')
+  const otherDialogs = page
+    .locator('dialog:modal, [role="dialog"], [aria-modal="true"], [data-reka-dialog-content][data-state="open"]')
+    .and(page.locator(':not([data-testid="coach-landing"])'))
+    .filter({ visible: true })
+
+  async function requireNoUnrelatedDialog() {
+    if (await otherDialogs.count() || await appModeSpotlight.isVisible())
+      throw new Error('App Mode picker proof encountered an unexpected overlay')
+  }
+
+  async function settleAppModeGuide(allowClose = true) {
+    const appModeArt = appModeLanding.locator('img[src="/assets/images/app-mode-landing.png"]')
+    const overlay = page.getByTestId('coach-landing-overlay')
+    const buttons = [stock.getByTestId('drop-zone-indicator'), picker]
+
+    async function measureWorkspace() {
+      const bodyBlocked = await page.evaluate(() => getComputedStyle(document.body).pointerEvents === 'none')
+      const hits = await Promise.all(buttons.map(inspectHitTarget))
+      return {
+        bodyBlocked,
+        pointerDisabled: hits.map((hit) => 'pointerEvents' in hit && hit.pointerEvents === 'none'),
+        hitTargets: hits.map((hit) =>
+          hit.hits?.some((point) => point.stack[0]?.insidePicker === true) ?? null
+        )
+      }
+    }
+
+    async function nextPaint() {
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+    }
+
+    async function verifyInteractiveWorkspace() {
+      await expect.poll(async () => {
+        await requireNoUnrelatedDialog()
+        if (await appModeLanding.isVisible() || await overlay.isVisible()) return false
+        return (await measureWorkspace()).hitTargets.every((hit) => hit === true)
+      }).toBe(true)
+      await nextPaint()
+      await requireNoUnrelatedDialog()
+      await expect(appModeLanding).toBeHidden()
+      await expect(overlay).toBeHidden()
+      for (const button of buttons) await expect(button).toBeEnabled()
+      const restored = await measureWorkspace()
+      expect(restored.hitTargets).toEqual([true, true])
+      return restored
+    }
+
+    await expect(page.getByTestId('linear-workflow-info')).toBeVisible()
+    await expect(page.getByTestId('builder-widget-item')).toHaveCount(0)
+    async function readState() {
+      await requireNoUnrelatedDialog()
+      if (await appModeLanding.isVisible())
+        return await appModeArt.isVisible() ? 'app-mode-guide' : 'unexpected-overlay'
+      if (await overlay.isVisible()) return 'pending'
+      const current = await measureWorkspace()
+      return current.hitTargets.every((hit) => hit === true) ? 'unobstructed' : 'pending'
+    }
+    await expect.poll(async () => {
+      const state = await readState()
+      if (state !== 'unobstructed') return state
+      await nextPaint()
+      return readState()
+    }).not.toBe('pending')
+    const state = await readState()
+    if (state === 'unexpected-overlay')
+      throw new Error('App Mode picker proof encountered an unexpected overlay')
+    if (state === 'pending')
+      throw new Error('App Mode workspace remained blocked without its recognized guide')
+    if (state === 'unobstructed') {
+      const ready = await verifyInteractiveWorkspace()
+      console.log('App Mode guide evidence ' + JSON.stringify({ state, ...ready }))
+      return state
+    }
+
+    if (!allowClose) throw new Error('The App Mode guide reopened after dismissal')
+    await expect(overlay).toBeVisible()
+    const close = appModeLanding.getByRole('button', { name: 'Close', exact: true })
+    await expect(close).toBeVisible()
+    await expect(close).toBeEnabled()
+    await expect.poll(async () => (await measureWorkspace()).hitTargets).toEqual([false, false])
+    console.log('App Mode guide evidence ' + JSON.stringify({ state, ...(await measureWorkspace()) }))
+    await requireNoUnrelatedDialog()
+    await close.click()
+    await expect(appModeLanding).toBeHidden()
+    await expect(overlay).toBeHidden()
+    await requireNoUnrelatedDialog()
+    const restored = await verifyInteractiveWorkspace()
+    console.log('App Mode guide evidence ' + JSON.stringify({
+      state: 'closed-with-user-click', ...restored
+    }))
+    return 'closed-with-user-click'
+  }
+
   const readChoice = (id = 1) => page.evaluate((nodeId) => {
     const app = (window as AppWindow).app
     return app?.graph.nodes.find((node) => Number(node.id) === nodeId)
@@ -288,6 +383,7 @@ try {
       expect(control.disabled).toBe(false)
       stage = 'click-and-filechooser'
       beforeClick = await inspectHitTarget(button)
+      await requireNoUnrelatedDialog()
       const [choose, clicked] = await Promise.allSettled([
         page.waitForEvent('filechooser'),
         button.click()
@@ -345,18 +441,21 @@ try {
   }
 
   await openApp(graph)
+  await settleAppModeGuide()
   await expect.poll(readChoice).toBe(empty)
   await expect(preview).toHaveCount(0)
   const baseWorked = await selectFile(3, 'stock')
   const referenceWorked = await selectFile(1, 'optional')
   expect({ baseWorked, referenceWorked }).toEqual({ baseWorked: true, referenceWorked: true })
 
+  await requireNoUnrelatedDialog()
   await field.getByRole('button', { name: 'Clear', exact: true }).click()
   await expect.poll(readChoice).toBe(empty)
   await expect(preview).toHaveCount(0)
   const saved = await page.evaluate(() => (window as AppWindow).app?.graph.serialize())
   if (!saved) throw new Error('The fixture could not be serialized after clearing')
   await openApp(saved)
+  expect(await settleAppModeGuide(false)).toBe('unobstructed')
   await expect(stock.getByTestId('drop-zone-media')).toBeVisible()
   await expect.poll(readChoice).toBe(empty)
   await expect(preview).toHaveCount(0)
@@ -368,6 +467,7 @@ try {
   expect(refreshed).toBe(true)
   await expect(picker).toBeVisible()
   expect(missingReferenceRequests).toEqual([])
+  expect(pageFailures.pageErrorCount).toBe(0)
   console.log('Packaged Chromium stock and optional picker, upload, clear, reopen and refresh passed')
 } finally {
   await browser.close()
