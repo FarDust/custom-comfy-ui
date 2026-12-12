@@ -1,5 +1,6 @@
 """Portable checks for the App Mode qualification trust boundaries."""
 
+import json
 import os
 import re
 import shutil
@@ -204,7 +205,7 @@ def test_docker_only_probe_keeps_product_sandbox_controls() -> None:
         assert "--read-only --cgroupns private --no-healthcheck" in commands
         assert "--cap-drop ALL --security-opt no-new-privileges" in commands
         assert "--cpus 2 --memory 6g --memory-swap 6g --pids-limit 512" in commands
-        assert "--log-driver local --log-opt max-size=2m --log-opt max-file=1" in commands
+        assert "--log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false" in commands
         assert "/tmp:rw,nosuid,nodev,size=512m" in commands
         assert "--entrypoint /bin/sh" in commands
     assert 'mkdir -p "$probe/toolchain/node/bin" "$probe/input" "$probe/output"' in early
@@ -265,3 +266,44 @@ def test_pr_qualifies_both_runner_images_before_unchanged_native_gates() -> None
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert any(step.get("uses") == "./.github/actions/app-mode-qualify" for step in build["steps"])
     assert "app-mode-docker-probe" not in jobs["publish-branch-images"]["needs"]
+
+
+@pytest.mark.parametrize(
+    ("action", "name"),
+    [
+        ("app-mode-docker-probe", "Qualify Docker startup with the exact pinned toolchain"),
+        ("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers"),
+        ("app-mode-qualify", "Verify genuine Core CPU schemas and native queue"),
+        ("app-mode-qualify", "Exercise packaged App Mode with Chromium and a synthetic image"),
+    ],
+)
+def test_owned_container_rejects_invalid_or_unbounded_logger_settings(action, name) -> None:
+    source = run_step(action, name)
+    assert "--log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false" in source
+    checked = re.search(
+        r'(\.\[0\]\.HostConfig\.LogConfig\.Type == "local" and\s*'
+        r'\(\.\[0\]\.HostConfig\.LogConfig\.Config \|[^\n]+\)) and',
+        source,
+    )
+    assert checked is not None
+    jq = shutil.which("jq")
+    if jq is None:
+        pytest.skip("Docker inspection expression requires jq")
+    expected = {"max-size": "2m", "max-file": "1", "compress": "false"}
+    for logger, config, valid in (
+        ("local", expected, True),
+        ("local", {"max-size": "2m", "max-file": "1"}, False),
+        ("local", {**expected, "compress": "true"}, False),
+        ("local", {**expected, "max-size": "20m"}, False),
+        ("local", {**expected, "max-file": "2"}, False),
+        ("json-file", expected, False),
+    ):
+        inspect = [{"HostConfig": {"LogConfig": {"Type": logger, "Config": config}}}]
+        result = subprocess.run(
+            [jq, "-e", checked.group(1)],
+            input=json.dumps(inspect),
+            text=True,
+            capture_output=True,
+            timeout=8,
+        )
+        assert result.returncode == (0 if valid else 1), result.stderr

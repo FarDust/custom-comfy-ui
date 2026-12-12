@@ -217,6 +217,17 @@ cap fails verification, publication stops before registry authentication.
 [Docker multiple exporters](https://docs.docker.com/build/exporters/#multiple-exporters),
 [ORAS v1.3.0](https://github.com/oras-project/oras/releases/tag/v1.3.0).
 
+### Qualification container logs
+
+Use Docker's local logger with a 2 MiB limit and one file for the startup probes,
+frontend preparation, native CPU service and Chromium witness. Set
+`compress=false` explicitly and verify all three options before starting the
+container. Moby enables compression for the local logger by default and rejects
+it at startup when only one file is retained. The startup comparison reproduced
+this failure on both Ubuntu runners before the shell executed. Only fixed
+diagnostic categories leave the frontend containers.
+[Local logger configuration in Docker Engine 29.4.2](https://github.com/moby/moby/blob/d3298094ac5111e5d67517a252d291d27543e408/daemon/logger/local/config.go).
+
 ### Activation and rollback
 
 Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an

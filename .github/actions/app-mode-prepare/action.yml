@@ -273,7 +273,7 @@ runs:
           fixture="$(docker create --pull=never --network "$network" --read-only --cgroupns private --no-healthcheck \
             --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
             --cpus 2 --memory 6g --memory-swap 6g --pids-limit 512 \
-            --log-driver local --log-opt max-size=2m --log-opt max-file=1 \
+            --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
             --label "io.fardust.comfyui.qa=$owner" \
             --tmpfs /tmp:rw,nosuid,nodev,size=512m \
             --mount "type=bind,source=$work/toolchain,target=/toolchain,readonly" \
@@ -285,6 +285,8 @@ runs:
           [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
           docker inspect "$fixture" | jq -e --arg path "$writable" --arg net "$network" --argjson ro "$expected_ro" \
             'length == 1 and .[0].HostConfig.ReadonlyRootfs and .[0].HostConfig.NetworkMode == $net and
+             .[0].HostConfig.LogConfig.Type == "local" and
+             (.[0].HostConfig.LogConfig.Config | .["max-size"] == "2m" and .["max-file"] == "1" and .compress == "false") and
              (.[0].Mounts | all(.Type == "tmpfs" or .Type == "bind")) and
              (([.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | [.Source, .Destination]] | sort) == $ro) and
              ([.[0].Mounts[] | select(.Type == "bind" and .RW)] |

@@ -85,11 +85,26 @@ runs:
           local mode="$1" start_code wait_code=not-run started exit_code oom daemon stderr raw
           local args=()
           if [[ "$mode" == attached ]]; then args=(--attach); fi
-          fixture="$(probe_command 12 docker create --pull=never --network bridge --read-only --cgroupns private --no-healthcheck             --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges             --cpus 2 --memory 6g --memory-swap 6g --pids-limit 512             --log-driver local --log-opt max-size=2m --log-opt max-file=1             --label "io.fardust.comfyui.qa=$owner"             --tmpfs /tmp:rw,nosuid,nodev,size=512m             --mount "type=bind,source=$probe/toolchain,target=/toolchain,readonly"             --mount "type=bind,source=$probe/output,target=/output"             --mount "type=bind,source=$probe/input,target=/input,readonly"             --env HOME=/tmp --env CI=true --env PATH=/toolchain/node/bin:/usr/bin:/bin             --env DISTRIBUTION=localhost --env USE_PROD_CONFIG=true --env ENABLE_MINIFY=true             --env FRONTEND_COMMIT_HASH=bbd4f88a9dd8e0f91d7b027d3f44b578b170e560             --entrypoint /bin/sh "$toolchain" -eu -c             'test -x /toolchain/node/bin/node && test -r /input/pnpm-lock.yaml && test -w /output || exit 60' 2>/dev/null)"
+          fixture="$(probe_command 12 docker create --pull=never --network bridge --read-only --cgroupns private --no-healthcheck \
+            --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
+            --cpus 2 --memory 6g --memory-swap 6g --pids-limit 512 \
+            --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
+            --label "io.fardust.comfyui.qa=$owner" \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+            --mount "type=bind,source=$probe/toolchain,target=/toolchain,readonly" \
+            --mount "type=bind,source=$probe/output,target=/output" \
+            --mount "type=bind,source=$probe/input,target=/input,readonly" \
+            --env HOME=/tmp --env CI=true --env PATH=/toolchain/node/bin:/usr/bin:/bin \
+            --env DISTRIBUTION=localhost --env USE_PROD_CONFIG=true --env ENABLE_MINIFY=true \
+            --env FRONTEND_COMMIT_HASH=bbd4f88a9dd8e0f91d7b027d3f44b578b170e560 \
+            --entrypoint /bin/sh "$toolchain" -eu -c \
+            'test -x /toolchain/node/bin/node && test -r /input/pnpm-lock.yaml && test -w /output || exit 60' 2>/dev/null)"
           [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
           probe_command 8 docker inspect "$fixture" 2>/dev/null | jq -e --arg root "$probe" --arg user "$uid:$gid" '
             length == 1 and .[0].Config.User == $user and .[0].HostConfig.ReadonlyRootfs and
             .[0].HostConfig.NetworkMode == "bridge" and .[0].HostConfig.CapDrop == ["ALL"] and
+            .[0].HostConfig.LogConfig.Type == "local" and
+            (.[0].HostConfig.LogConfig.Config | .["max-size"] == "2m" and .["max-file"] == "1" and .compress == "false") and
             ([.[0].Mounts[] | select(.Type != "tmpfs") | [.Type, .Source, .Destination, .RW]] | sort) ==
             ([["bind", ($root + "/input"), "/input", false],
               ["bind", ($root + "/output"), "/output", true],

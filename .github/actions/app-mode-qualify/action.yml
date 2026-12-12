@@ -67,7 +67,7 @@ runs:
         docker image inspect "$image" | jq -e '(.[0].Config.Volumes // {}) == {}' >/dev/null
         fixture="$(docker create --pull=never --network=none --read-only --cgroupns private --no-healthcheck \
           --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
-          --log-driver local --log-opt max-size=2m --log-opt max-file=1 \
+          --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
           --env HOME=/tmp --env XDG_CACHE_HOME=/tmp \
           --label "io.fardust.comfyui.qa=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
           --cpus 2 --memory 4g --memory-swap 4g --pids-limit 256 \
@@ -87,6 +87,8 @@ runs:
         test "$(docker inspect --format '{{.Image}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CgroupnsMode}} {{json .HostConfig.PidMode}}' "$fixture")" = "$image none true private \"\""
         docker inspect "$fixture" | jq -e --arg data "$data" --arg harness "$harness" --arg user "$uid:$gid" \
           'length == 1 and .[0].Config.User == $user and
+           .[0].HostConfig.LogConfig.Type == "local" and
+           (.[0].HostConfig.LogConfig.Config | .["max-size"] == "2m" and .["max-file"] == "1" and .compress == "false") and
            (.[0].Mounts | all(.Type == "tmpfs" or (.Type == "bind" and (.RW | not)))) and
            ([.[0].Mounts[] | select(.Type == "bind") | [.Source, .Destination]] | sort) ==
            ([[$data, "/data"], [$harness, "/qa"]] | sort)' >/dev/null
@@ -204,7 +206,7 @@ runs:
         browser="$(docker create --pull=never --network "container:$fixture" --read-only --cgroupns private --no-healthcheck \
           --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges --init \
           --cpus 2 --memory 2g --memory-swap 2g --pids-limit 256 --shm-size 256m \
-          --log-driver local --log-opt max-size=2m --log-opt max-file=1 \
+          --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
           --label "io.fardust.comfyui.qa=$owner" --tmpfs /tmp:rw,nosuid,nodev,size=256m \
           --mount "type=bind,source=$work/toolchain,target=/toolchain,readonly" \
           --mount "type=bind,source=$work/browser,target=/harness,readonly" \
@@ -230,6 +232,8 @@ runs:
           --arg toolchain "$work/toolchain" --arg harness "$work/browser" \
           'length == 1 and .[0].Config.User == $user and .[0].HostConfig.ReadonlyRootfs and
            .[0].HostConfig.NetworkMode == $net and
+           .[0].HostConfig.LogConfig.Type == "local" and
+           (.[0].HostConfig.LogConfig.Config | .["max-size"] == "2m" and .["max-file"] == "1" and .compress == "false") and
            (.[0].Mounts | all(.Type == "tmpfs" or (.Type == "bind" and (.RW | not)))) and
            ([.[0].Mounts[] | select(.Type == "bind") | [.Source, .Destination]] | sort) ==
            ([[$toolchain, "/toolchain"], [$harness, "/harness"]] | sort)' >/dev/null
