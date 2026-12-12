@@ -144,10 +144,42 @@ jobs:
             --output "$work/toolchain/pnpm.tgz" https://registry.npmjs.org/pnpm/-/pnpm-12.23.0.tgz
           test "sha512-$(openssl dgst -sha512 -binary "$work/toolchain/pnpm.tgz" | openssl base64 -A)" = \
             'sha512-AtqU/68TP0YHQyKv5VL5DUC19xriWa77zNrMUIWx1hfpjWXgEx9XSLm2dEWXjuUFXX1ZpHPx7vDVBIVP781ZdQ=='
-          tar -xzf "$work/toolchain/pnpm.tgz" -C "$work/toolchain"
-          ln -s "$work/toolchain/package/bin/pnpm.cjs" "$work/toolchain/node/bin/pnpm"
+          # pnpm 12's JS entry delegates to a platform executable. Install the
+          # corresponding pinned payload so the wrapper never has to fetch it.
+          [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 && "$(getconf GNU_LIBC_VERSION)" == "glibc "* ]]
+          pnpm_package="$work/toolchain/pnpm/package"
+          pnpm_native="$pnpm_package/node_modules/@pnpm/exe.linux-x64"
+          mkdir -p "$pnpm_package"
+          tar -xzf "$work/toolchain/pnpm.tgz" --strip-components=1 -C "$pnpm_package"
+          jq -e '.name == "pnpm" and .version == "12.23.0" and .bin.pnpm == "pnpm" and
+            .optionalDependencies["@pnpm/exe.linux-x64"] == "12.23.0"' "$pnpm_package/package.json" >/dev/null
+          [[ -f "$pnpm_package/bin/pnpm.mjs" && ! -L "$pnpm_package/bin/pnpm.mjs" ]]
+          curl --fail --silent --show-error --proto '=https' --max-time 180 \
+            --output "$work/toolchain/pnpm-linux-x64.tgz" \
+            https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.23.0.tgz
+          test "sha512-$(openssl dgst -sha512 -binary "$work/toolchain/pnpm-linux-x64.tgz" | openssl base64 -A)" = \
+            'sha512-vu/N1nUJxLA0IIumbxL/rR6leGA+++SQY0XL+5KPJ1O2kyvzJoLQYL1ibLGO7TRqsZ90wclboEdhIIWvr3Qsig=='
+          mkdir -p "$pnpm_native"
+          tar -xzf "$work/toolchain/pnpm-linux-x64.tgz" --strip-components=1 -C "$pnpm_native"
+          jq -e '.name == "@pnpm/exe.linux-x64" and .version == "12.23.0" and
+            .os == ["linux"] and .cpu == ["x64"] and .libc == ["glibc"]' "$pnpm_native/package.json" >/dev/null
+          cat > "$work/toolchain/node/bin/pnpm" <<'PNPM'
+          #!/bin/sh
+          set -eu
+          bin_dir=${0%/*}
+          package="$bin_dir/../../pnpm/package"
+          native="$package/node_modules/@pnpm/exe.linux-x64/pnpm"
+          if ! [ -f "$native" ] || [ -L "$native" ] || ! [ -x "$native" ]; then
+            echo 'Pinned pnpm Linux x64 executable is missing or invalid' >&2
+            exit 1
+          fi
+          exec "$bin_dir/node" "$package/bin/pnpm.mjs" "$@"
+          PNPM
+          chmod 755 "$work/toolchain/node/bin/pnpm"
           export PATH="$work/toolchain/node/bin:$PATH"
           export HOME="$work/home"
+          test "$(command -v node)" = "$work/toolchain/node/bin/node"
+          test "$(command -v pnpm)" = "$work/toolchain/node/bin/pnpm"
           test "$(node --version)" = v26.8.2
           test "$(pnpm --version)" = 12.23.0
           cd "$work/frontend"

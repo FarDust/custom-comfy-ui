@@ -48,8 +48,13 @@ nor a separate repository or image registry.
    `40e1d3225c1c9ae9a2671c98ecb9857e4d5555026394f348645676798840d5c5`.
    Use pnpm 12.23.0, whose registry tarball SRI is
    `sha512-AtqU/68TP0YHQyKv5VL5DUC19xriWa77zNrMUIWx1hfpjWXgEx9XSLm2dEWXjuUFXX1ZpHPx7vDVBIVP781ZdQ==`.
-   Validate these before extraction. Use the upstream `pnpm fetch` followed
-   by `pnpm install --offline --frozen-lockfile` with the prepared store.
+   Pin the matching [Linux x64 glibc executable package](https://registry.npmjs.org/%40pnpm%2Fexe.linux-x64/12.23.0)
+   to `sha512-vu/N1nUJxLA0IIumbxL/rR6leGA+++SQY0XL+5KPJ1O2kyvzJoLQYL1ibLGO7TRqsZ90wclboEdhIIWvr3Qsig==`.
+   Verify the archives before extraction. Place the native executable in the
+   installed package location that the wrapper resolves and invoke the wrapper
+   with the pinned Node interpreter. This keeps pnpm's own binary bootstrap
+   out of the offline build. Use the upstream `pnpm fetch` followed by
+   `pnpm install --offline --frozen-lockfile` with the prepared store.
    Run the build without build credentials and with outbound traffic disabled
    once the declared dependencies have been fetched. Preserve any install
    failure for diagnosis instead of relaxing the lockfile.
