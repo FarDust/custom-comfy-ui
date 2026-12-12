@@ -180,6 +180,53 @@ runs:
           exit "$status"
         }
         trap settle_exit EXIT
+        report_sandbox_failure() {
+          local phase="$1" attach="$2" state="$3" running exit_code oom stage category
+          if [[ "$state" =~ ^(true|false)\ ([0-9]{1,3})\ (true|false)$ ]]; then
+            read -r running exit_code oom <<< "$state"
+          else
+            running=unknown exit_code=unknown oom=unknown
+          fi
+          case "$phase:$exit_code" in
+            fetch:61) stage=node-version ;;
+            fetch:62) stage=pnpm-version ;;
+            fetch:63) stage=copy-lock-input ;;
+            fetch:64) stage=pnpm-fetch ;;
+            build:65) stage=materialize-workspace ;;
+            build:66) stage=offline-install ;;
+            build:67) stage=vitest ;;
+            build:68) stage=frontend-build ;;
+            *) stage=container-start-or-exit ;;
+          esac
+          category="$(timeout 8 docker logs --tail 80 "$fixture" 2>&1 | LC_ALL=C awk '
+            /unexpected argument|Unknown option/ { cli = 1 }
+            /ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_LOCKFILE|ERR_PNPM_NO_LOCKFILE/ { lock = 1 }
+            /ERR_PNPM_.*INTEGRITY|ERR_PNPM_PATCH/ { integrity = 1 }
+            /ERR_PNPM_FETCH_401|ERR_PNPM_FETCH_403/ { denied = 1 }
+            /ERR_PNPM_FETCH_404|ERR_PNPM_NO_MATCHING_VERSION/ { missing = 1 }
+            /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|error sending request/ { network = 1 }
+            /ENOSPC|No space left on device/ { disk = 1 }
+            /EACCES|Permission denied|Read-only file system/ { filesystem = 1 }
+            /error while loading shared libraries|GLIBC_.*not found|Exec format error/ { toolchain = 1 }
+            END {
+              if (cli) print "cli-argument";
+              else if (lock) print "lockfile";
+              else if (integrity) print "package-integrity-or-patch";
+              else if (denied) print "registry-denied";
+              else if (missing) print "package-unavailable";
+              else if (network) print "network";
+              else if (disk) print "disk";
+              else if (filesystem) print "filesystem";
+              else if (toolchain) print "toolchain";
+              else print "unclassified";
+            }' || true)"
+          case "$category" in
+            cli-argument|lockfile|package-integrity-or-patch|registry-denied|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
+            *) category=unavailable ;;
+          esac
+          printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s\n' \
+            "$phase" "$stage" "$attach" "$running" "$exit_code" "$oom" "$category" >&2
+        }
         run_sandbox() {
           local phase="$1" network="$2" writable="$3" program="$4"
           shift 4
@@ -208,30 +255,32 @@ runs:
              (([.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | [.Source, .Destination]] | sort) == $ro) and
              ([.[0].Mounts[] | select(.Type == "bind" and .RW)] |
               length == 1 and .[0].Source == $path and .[0].Destination == "/output")' >/dev/null
+          # Docker state and fixed categories are the only diagnostic exports.
           # Never forward guest text as a GitHub workflow command.
-          if ! timeout 480 docker start --attach "$fixture" >/dev/null 2>&1 ||
-             [[ "$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$fixture")" != 'false 0' ]]; then
-            echo "Isolated frontend $phase failed" >&2
+          local attach=0 state
+          timeout 480 docker start --attach "$fixture" >/dev/null 2>&1 || attach=$?
+          state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$fixture" 2>/dev/null)" ||
+            state=unavailable
+          if [[ "$attach" != 0 || "$state" != 'false 0 false' ]]; then
+            report_sandbox_failure "$phase" "$attach" "$state"
             return 1
           fi
           retire
         }
         run_sandbox fetch bridge "$work/fetch-output" '
-          test "$(node --version)" = v26.8.2
-          test "$(pnpm --version)" = 12.23.0
-          cp -a /input/. /output/
-          cd /output
-          pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store
+          test "$(node --version)" = v26.8.2 || exit 61
+          test "$(pnpm --version)" = 12.23.0 || exit 62
+          cp -a /input/. /output/ && cd /output || exit 63
+          pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store || exit 64
         ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
         run_sandbox build none "$work/build-output" '
-          mkdir /output/frontend /output/store
-          tar -xf /source.tar --no-same-owner --no-same-permissions -C /output/frontend
-          cp -a /fetch/store/. /output/store/
-          cd /output/frontend
-          pnpm install --offline --frozen-lockfile --store-dir /output/store
+          mkdir /output/frontend /output/store &&
+            tar -xf /source.tar --no-same-owner --no-same-permissions -C /output/frontend &&
+            cp -a /fetch/store/. /output/store/ && cd /output/frontend || exit 65
+          pnpm install --offline --frozen-lockfile --store-dir /output/store || exit 66
           pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
-            src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts
-          pnpm build
+            src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts || exit 67
+          pnpm build || exit 68
         ' --mount "type=bind,source=$work/frontend.tar,target=/source.tar,readonly" \
           --mount "type=bind,source=$work/fetch-output,target=/fetch,readonly"
         test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"

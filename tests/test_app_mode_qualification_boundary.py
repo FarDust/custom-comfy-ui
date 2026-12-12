@@ -1,8 +1,12 @@
 """Portable checks for the App Mode qualification trust boundaries."""
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ACTIONS = Path(__file__).resolve().parents[1] / ".github" / "actions"
@@ -117,3 +121,36 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
     assert "python -I /qa/protected-mask-native.py >/dev/null 2>&1" in cpu
     assert "python -I /qa/app-mode-native.py >/dev/null 2>&1" in cpu
     assert "$GITHUB_WORKSPACE" not in cpu
+
+
+@pytest.mark.parametrize(
+    ("phase", "state", "expected_stage", "guest_text", "expected_category"),
+    [
+        ("fetch", "false 61 false", "node-version", "GLIBC_2.41 not found", "toolchain"),
+        ("fetch", "false 64 false", "pnpm-fetch", "ERR_PNPM_FETCH_403", "registry-denied"),
+        ("build", "false 137 true", "container-start-or-exit", "no supported marker", "unclassified"),
+        ("fetch", "not an inspect receipt", "container-start-or-exit", "unexpected argument", "cli-argument"),
+    ],
+)
+def test_sandbox_failure_reports_only_typed_docker_state_and_fixed_categories(
+    phase, state, expected_stage, guest_text, expected_category,
+) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    function = source[source.index("report_sandbox_failure() {"):source.index("run_sandbox() {")]
+    program = (
+        function
+        + 'timeout() { printf "%s\\n" "$GUEST_TEXT" "::error::untrusted-workflow-command" "fixture-sensitive"; }\n'
+        + 'fixture=owned; report_sandbox_failure "$1" 1 "$2"\n'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", program, "sandbox-diagnostic-test", phase, state],
+        env={**os.environ, "GUEST_TEXT": guest_text},
+        capture_output=True, check=True, text=True, timeout=8,
+    )
+    assert result.stdout == ""
+    assert f"phase={phase} stage={expected_stage} " in result.stderr
+    assert f"diagnostic={expected_category}\n" in result.stderr
+    assert "::" not in result.stderr and "fixture-sensitive" not in result.stderr and guest_text not in result.stderr
