@@ -143,9 +143,14 @@ upstream browser regression with its fixture-supplied metadata remains part
 of the frontend patch and a distinct test.
 
 The hosted gate checks served assets, both real node registrations and the
-protected-mask and reference CPU queue cases. First it verifies service
-readiness on the isolated loopback with a bounded probe targeted by Docker
-container ID. For a failed CPU phase, the job records the command exit,
+protected-mask and reference CPU queue cases. Manager enumerates the carrier's
+external custom-node search root at startup. The hosted fixture creates only an
+empty config/comfy/custom_nodes tree under a fresh runner-owned directory,
+binds it at /data read-only, and verifies the bind before starting. Both
+qualification nodes load from the candidate image, and temporary images,
+workflows and Manager user state use the existing writable tmpfs mounts.
+The workflow verifies service readiness on the isolated loopback with a bounded
+probe targeted by Docker container ID. For a failed CPU phase, the job records the command exit,
 available PID and cgroup
 memory samples, and the owned container's terminal state and recent events
 before cleanup. The 4 GiB RAM, no additional swap and 256 PID limits match

@@ -253,6 +253,10 @@ jobs:
           export DOCKER_CONFIG="$work/docker"
           image="$(cat "$work/image-id")"
           [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # Manager enumerates the carrier's configured custom-node search directory.
+          data="$work/fixture-data"
+          mkdir -m 700 "$data"
+          mkdir -p "$data/config/comfy/custom_nodes"
           fixture="$(docker create --pull=never --network=none --read-only --cgroupns private \
             --label "io.fardust.comfyui.qa=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --cpus 2 --memory 4g --memory-swap 4g --pids-limit 256 \
@@ -262,6 +266,7 @@ jobs:
             --env COMFYUI_PROTECTED_MASK_CORE=0.48.0 --env COMFYUI_PROTECTED_MASK_MANAGER=V4.6 \
             --tmpfs /tmp:rw,nosuid,nodev,size=256m \
             --tmpfs /stable-diffusion/user:rw,nosuid,nodev,size=64m \
+            --mount "type=bind,source=$data,target=/data,readonly" \
             --mount "type=bind,source=$GITHUB_WORKSPACE/tests/test_app_mode_candidate_native.py,target=/app-mode-native.py,readonly" \
             --mount "type=bind,source=$GITHUB_WORKSPACE/scripts/verify_protected_mask_queue.py,target=/protected-mask-native.py,readonly" \
             "$image" --cpu --disable-metadata --input-directory /tmp/comfy-input \
@@ -270,6 +275,11 @@ jobs:
           [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
           printf '%s\n' "$fixture" > "$work/container-id"
           test "$(docker inspect --format '{{.Image}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CgroupnsMode}} {{json .HostConfig.PidMode}}' "$fixture")" = "$image none true private \"\""
+          data_mount="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Type}} {{.Source}} {{.RW}}{{end}}{{end}}' "$fixture")"
+          if [[ "$data_mount" != "bind $data false" ]]; then
+            echo 'CPU fixture requires the exact read-only synthetic /data bind' >&2
+            exit 1
+          fi
           date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$work/container-start-time"
           echo 'Checking CPU service readiness on the isolated loopback'
           docker start "$fixture"
