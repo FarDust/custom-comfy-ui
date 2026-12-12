@@ -116,7 +116,8 @@ def sidecar_paths(database: Path) -> tuple[Path, ...]:
     )
 
 
-def verify_sidecars(database: Path, catalog: FileIdentity) -> None:
+def verify_sidecars(database: Path, catalog: FileIdentity) -> frozenset[Path]:
+    verified = set()
     for path in sidecar_paths(database):
         try:
             sidecar = path.lstat()
@@ -130,6 +131,8 @@ def verify_sidecars(database: Path, catalog: FileIdentity) -> None:
         ):
             raise CatalogStorageError("Gallery catalog has a foreign SQLite sidecar.")
         require_private(sidecar)
+        verified.add(path)
+    return frozenset(verified)
 
 
 @dataclass(frozen=True)

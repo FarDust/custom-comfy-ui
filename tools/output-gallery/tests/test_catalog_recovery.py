@@ -226,8 +226,8 @@ def test_mount_drift_after_connection_is_rejected_before_schema_or_writes(
     baseline = settings.database_path.read_bytes()
     base_connect = sqlite_adapter.connect_catalog
 
-    def swap_mount_after_connection(path: Path, *, mode: str):
-        connection = base_connect(path, mode=mode)
+    def swap_mount_after_connection(path: Path, *, mode: str, immutable: bool):
+        connection = base_connect(path, mode=mode, immutable=immutable)
         assert mode == "rw"
         inventory[0] = inventory[0].replace("52 31", "61 31")
         return connection

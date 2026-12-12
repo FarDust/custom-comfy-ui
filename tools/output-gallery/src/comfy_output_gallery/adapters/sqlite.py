@@ -121,24 +121,73 @@ def pin_catalog(
     return verify
 
 
+def connect_verified_catalog(
+    path: Path,
+    verify_storage: Callable[[], None],
+    *,
+    mode: Literal["ro", "rw"] = "ro",
+    legacy: bool = False,
+    immutable: bool = False,
+    recover_hot_journal: bool = False,
+) -> sqlite3.Connection:
+    def checked(access: Literal["ro", "rw"]) -> sqlite3.Connection:
+        verify_storage()
+        connection = connect_catalog(path, mode=access, immutable=immutable)
+        try:
+            verify_storage()
+            check_catalog_schema(connection, legacy=legacy)
+            verify_storage()
+        except (sqlite3.Error, CatalogStorageError, OSError):
+            connection.close()
+            raise
+        return connection
+
+    try:
+        return checked(mode)
+    except CatalogStorageError as error:
+        cause = error.__cause__
+        if (
+            mode != "ro"
+            or immutable
+            or not recover_hot_journal
+            or not isinstance(cause, sqlite3.DatabaseError)
+            or getattr(cause, "sqlite_errorcode", None)
+            != sqlite3.SQLITE_READONLY_ROLLBACK
+        ):
+            raise
+
+    verify_storage()
+    catalog = FileIdentity.read_catalog(path, private=True)
+    journal = path.with_name(path.name + "-journal")
+    if journal in verify_sidecars(path, catalog):
+        # SQLite must write the rollback before it can read the recovered schema.
+        # The writable open is non-creating and never runs application DDL.
+        with closing(checked("rw")):
+            pass
+    return checked("ro")
+
+
 class SqliteOutputCatalog:
     def __init__(
         self, path: Path, verify_mount: Callable[[], MountEntry] | None = None
     ) -> None:
         self._path = path
         self._verify_storage = pin_catalog(path, verify_mount)
+        self._recover_hot_journal = verify_mount is not None
         with closing(self._connect()):
             pass
 
     def _connect(self, *, writable: bool = False) -> sqlite3.Connection:
-        self._verify_storage()
-        connection = connect_catalog(self._path, mode="rw" if writable else "ro")
+        connection = connect_verified_catalog(
+            self._path,
+            self._verify_storage,
+            mode="rw" if writable else "ro",
+            recover_hot_journal=self._recover_hot_journal,
+        )
         try:
-            self._verify_storage()
-            check_catalog_schema(connection)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
-        except (sqlite3.Error, CatalogStorageError):
+        except sqlite3.Error:
             connection.close()
             raise
         return connection

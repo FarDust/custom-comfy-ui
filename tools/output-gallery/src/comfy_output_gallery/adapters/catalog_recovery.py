@@ -20,7 +20,12 @@ from .catalog_mount import (
     require_private,
     sidecar_paths,
 )
-from .sqlite import VERSIONED_SCHEMA, check_catalog_schema, connect_catalog
+from .sqlite import (
+    VERSIONED_SCHEMA,
+    check_catalog_schema,
+    connect_catalog,
+    connect_verified_catalog,
+)
 
 
 def _refuse_sidecars(path: Path) -> None:
@@ -234,6 +239,7 @@ def _backup(
     *,
     immutable: bool,
     legacy: bool,
+    recover_hot_journal: bool = False,
 ) -> str:
     deadline = monotonic() + 30
 
@@ -241,13 +247,18 @@ def _backup(
         if monotonic() >= deadline:
             raise CatalogStorageError("SQLite online backup exceeded its time limit.")
 
-    verify_source()
     with (
-        closing(connect_catalog(source, mode="ro", immutable=immutable)) as current,
+        closing(
+            connect_verified_catalog(
+                source,
+                verify_source,
+                legacy=legacy,
+                immutable=immutable,
+                recover_hot_journal=recover_hot_journal,
+            )
+        ) as current,
         closing(connect_catalog(staged, mode="rwc")) as copy,
     ):
-        verify_source()
-        check_catalog_schema(current, legacy=legacy)
         current.backup(copy, pages=128, progress=check_progress, sleep=0.05)
         _check_integrity(copy, legacy=legacy)
         if copy.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
@@ -267,7 +278,14 @@ def backup_catalog(
     legacy: bool = False,
 ) -> str:
     with _new_catalog(destination, verify_destination) as staged:
-        return _backup(source, staged, verify_source, immutable=False, legacy=legacy)
+        return _backup(
+            source,
+            staged,
+            verify_source,
+            immutable=False,
+            legacy=legacy,
+            recover_hot_journal=True,
+        )
 
 
 def restore_catalog(
