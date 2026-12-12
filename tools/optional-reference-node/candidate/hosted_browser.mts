@@ -1,4 +1,5 @@
 import { chromium, expect } from '@playwright/test'
+import type { Locator } from '@playwright/test'
 import type { ComfyApp } from './src/scripts/app'
 
 type PickerEvent = {
@@ -20,6 +21,99 @@ const pixels = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC',
   'base64'
 )
+function actionabilityFailure(reason: unknown) {
+  const message = reason instanceof Error ? reason.message : ''
+  const conditions = [
+    ['strictness', /strict mode violation|resolved to (?:[2-9]|\d{2,}) elements/i],
+    ['detached', /(?:element|frame) (?:was|is) detached|not attached to the DOM/i],
+    ['off-viewport', /outside (?:of )?the viewport|not in the viewport/i],
+    ['intercepted-pointer', /intercepts? pointer events|another element would receive the click/i],
+    ['unstable', /element is not stable/i],
+    ['hidden', /element is not visible/i],
+    ['disabled', /element is not enabled|element is disabled/i],
+    ['frame-closed', /target page, context or browser has been closed|frame was detached/i],
+    ['retrying', /retrying click action|retrying pointer action/i],
+    ['scrolling', /scrolling into view/i],
+    ['actionability-wait', /waiting for element to be visible, enabled and stable/i]
+  ] as const
+  const knownNames = ['TimeoutError', 'TargetClosedError', 'Error']
+  const name = reason instanceof Error
+    ? (knownNames.includes(reason.name) ? reason.name : 'OtherError')
+    : 'UnknownRejection'
+  return {
+    name,
+    conditions: conditions.filter(([, pattern]) => pattern.test(message)).map(([kind]) => kind)
+  }
+}
+
+async function inspectHitTarget(button: Locator) {
+  try {
+    return await button.evaluate((element) => {
+      const rect = element.getBoundingClientRect()
+      const style = getComputedStyle(element)
+      const tolerance = (value: number) => Math.round(value * 100) / 100
+      const viewport = { width: innerWidth, height: innerHeight }
+      function describe(hit: Element) {
+        const tag = hit.tagName.toLowerCase()
+        const allowedTags = ['html', 'body', 'button', 'div', 'span', 'input', 'dialog', 'canvas', 'img', 'svg', 'path']
+        const allowedTestIds = [
+          'app-loading-overlay', 'app-mode-widget-item', 'drop-zone-indicator',
+          'drop-zone-media', 'linear-widgets'
+        ]
+        const testId = hit.getAttribute('data-testid')
+        const pointerEvents = getComputedStyle(hit).pointerEvents
+        return {
+          tag: allowedTags.includes(tag) ? tag : 'other',
+          testId: testId && allowedTestIds.includes(testId) ? testId : undefined,
+          insidePicker: element.contains(hit),
+          inAppField: !!hit.closest('[data-testid="app-mode-widget-item"]'),
+          inModal: !!hit.closest('dialog, [role="dialog"], [aria-modal="true"]'),
+          pointerEvents: pointerEvents === 'none' ? 'none' : 'other'
+        }
+      }
+      const visible = {
+        left: Math.max(0, rect.left),
+        top: Math.max(0, rect.top),
+        right: Math.min(viewport.width, rect.right),
+        bottom: Math.min(viewport.height, rect.bottom)
+      }
+      const points = [
+        { kind: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+      ]
+      if (visible.left < visible.right && visible.top < visible.bottom)
+        points.push({
+          kind: 'visible-center',
+          x: (visible.left + visible.right) / 2,
+          y: (visible.top + visible.bottom) / 2
+        })
+      return {
+        viewport,
+        rect: {
+          x: tolerance(rect.x), y: tolerance(rect.y),
+          width: tolerance(rect.width), height: tolerance(rect.height)
+        },
+        connected: element.isConnected,
+        clientRects: element.getClientRects().length,
+        pointerEvents: style.pointerEvents === 'none' ? 'none' : 'other',
+        hiddenOverflowAncestor: (() => {
+          for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+            const { overflowX, overflowY } = getComputedStyle(parent)
+            if (overflowX === 'hidden' || overflowY === 'hidden' ||
+                overflowX === 'clip' || overflowY === 'clip') return true
+          }
+          return false
+        })(),
+        hits: points.map(({ kind, x, y }) => ({
+          kind, x: tolerance(x), y: tolerance(y),
+          stack: document.elementsFromPoint(x, y).slice(0, 4).map(describe)
+        }))
+      }
+    }, undefined, { timeout: 3_000 })
+  } catch (error) {
+    return { unavailable: actionabilityFailure(error) }
+  }
+}
+
 const browser = await chromium.launch()
 try {
   const page = await browser.newPage({ serviceWorkers: 'block' })
@@ -138,6 +232,17 @@ try {
     await overlay.waitFor({ state: 'attached' })
     await overlay.waitFor({ state: 'hidden' })
     await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+    const browserViewport = await page.evaluate(() => ({
+      width: innerWidth, height: innerHeight,
+      documentWidth: document.documentElement.clientWidth,
+      documentHeight: document.documentElement.clientHeight,
+      visualWidth: window.visualViewport?.width,
+      visualHeight: window.visualViewport?.height,
+      devicePixelRatio
+    }))
+    console.log('App Mode ready viewport ' + JSON.stringify({
+      configured: page.viewportSize(), observed: browserViewport
+    }))
     await page.evaluate(async (workflow) => {
       const app = (window as AppWindow).app
       if (!app) throw new Error('The packaged Comfy UI is unavailable')
@@ -165,6 +270,10 @@ try {
     let control: { tag: string; disabled: boolean; hasAccessibleLabel: boolean } | undefined
     let click: PromiseSettledResult<void>['status'] | undefined
     let chooser: 'fulfilled' | 'rejected' | undefined
+    let clickFailure: ReturnType<typeof actionabilityFailure> | undefined
+    let chooserFailure: ReturnType<typeof actionabilityFailure> | undefined
+    let beforeClick: Awaited<ReturnType<typeof inspectHitTarget>> | undefined
+    let afterClick: Awaited<ReturnType<typeof inspectHitTarget>> | undefined
     let passed = false
     let failureType: string | undefined
     try {
@@ -178,13 +287,19 @@ try {
       expect(control.tag).toBe('BUTTON')
       expect(control.disabled).toBe(false)
       stage = 'click-and-filechooser'
+      beforeClick = await inspectHitTarget(button)
       const [choose, clicked] = await Promise.allSettled([
         page.waitForEvent('filechooser'),
         button.click()
       ])
       click = clicked.status
       chooser = choose.status
-      if (clicked.status !== 'fulfilled' || choose.status !== 'fulfilled') return false
+      if (clicked.status === 'rejected') clickFailure = actionabilityFailure(clicked.reason)
+      if (choose.status === 'rejected') chooserFailure = actionabilityFailure(choose.reason)
+      if (clicked.status !== 'fulfilled' || choose.status !== 'fulfilled') {
+        afterClick = await inspectHitTarget(button)
+        return false
+      }
       stage = 'upload-and-preview'
       const file = 'app-mode-' + kind + '.png'
       await Promise.all([
@@ -219,7 +334,8 @@ try {
         }
       }, id)
       console.log('App Mode picker evidence ' + JSON.stringify({
-        kind, stage, passed, failureType, control, click, chooser, browserState,
+        kind, stage, passed, failureType, control, click, chooser, clickFailure,
+        chooserFailure, beforeClick, afterClick, browserState,
         errorConsoleCount: pageFailures.errorConsoleCount - before.errorConsoleCount,
         pageErrorCount: pageFailures.pageErrorCount - before.pageErrorCount,
         fileChooserEvents: pageFailures.fileChooserEvents - before.fileChooserEvents,
