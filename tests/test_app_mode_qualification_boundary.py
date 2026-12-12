@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-ACTIONS = Path(__file__).resolve().parents[1] / ".github" / "actions"
+ACTIONS = Path(os.path.abspath(__file__)).parents[1] / ".github" / "actions"
 
 
 def action_steps(name: str) -> list[dict]:
@@ -59,7 +59,11 @@ def test_frontend_only_executes_in_scoped_guest_with_isolated_outputs() -> None:
         'length == 1 and .[0].Source == $path and .[0].Destination == "/output"'
         in build
     )
-    assert 'docker start --attach "$fixture" >/dev/null 2>&1' in build
+    assert 'run_sandbox startup-probe bridge "$work/fetch-output"' in fetch
+    assert '[[ "$phase" != startup-probe ]] || deadline=30' in fetch
+    assert fetch.index("run_sandbox startup-probe bridge") < fetch.index("run_sandbox fetch bridge")
+    assert 'docker start --attach "$fixture" 2>&1 >/dev/null' in build
+    assert "docker inspect --format '{{.State.Error}}'" in build
     assert not any(
         phrase in build
         for phrase in (
@@ -143,7 +147,7 @@ def test_sandbox_failure_reports_only_typed_docker_state_and_fixed_categories(
     program = (
         function
         + 'timeout() { printf "%s\\n" "$GUEST_TEXT" "::error::untrusted-workflow-command" "fixture-sensitive"; }\n'
-        + 'fixture=owned; report_sandbox_failure "$1" 1 "$2"\n'
+        + 'fixture=owned; report_sandbox_failure "$1" 1 "$2" mount oci-launch\n'
     )
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-c", program, "sandbox-diagnostic-test", phase, state],
@@ -152,5 +156,35 @@ def test_sandbox_failure_reports_only_typed_docker_state_and_fixed_categories(
     )
     assert result.stdout == ""
     assert f"phase={phase} stage={expected_stage} " in result.stderr
-    assert f"diagnostic={expected_category}\n" in result.stderr
+    assert f"diagnostic={expected_category} daemon_error=mount attach_stderr=oci-launch\n" in result.stderr
     assert "::" not in result.stderr and "fixture-sensitive" not in result.stderr and guest_text not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("raw", "category"),
+    [
+        ("", "none"),
+        ("failed to create shim task: OCI runtime create failed: error mounting path", "mount"),
+        ("Failed to set up container networking: iptables: permission denied", "network-setup"),
+        ("OCI runtime create failed: unable to apply cgroup configuration", "cgroup"),
+        ("OCI runtime create failed: executable file not found", "entrypoint"),
+        ("::error::untrusted-workflow-command /private/path", "unclassified"),
+        ("x" * 16_384 + "\nOCI runtime create failed: error mounting private input", "unclassified"),
+    ],
+)
+def test_start_error_classifier_emits_only_enum_for_a_bounded_sample(raw, category) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    functions = source[source.index("classify_start_error() {"):source.index("report_sandbox_failure() {")]
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", functions + "bounded_start_error"],
+        input=raw,
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=8,
+    )
+    assert result.stdout == f"{category}\n"
+    assert result.stderr == ""

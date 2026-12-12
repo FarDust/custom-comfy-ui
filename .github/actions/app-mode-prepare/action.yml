@@ -180,14 +180,46 @@ runs:
           exit "$status"
         }
         trap settle_exit EXIT
+        classify_start_error() {
+          # Consume bounded diagnostics without printing any input text.
+          LC_ALL=C awk '
+            { line = tolower($0) }
+            line ~ /no space left on device|enospc/ { storage = 1 }
+            line ~ /failed to set up container networking|network sandbox|failed to create endpoint|iptables|nftables/ { network = 1 }
+            line ~ /failed to mount|error mounting|mount source path|not a directory/ { mount = 1 }
+            line ~ /seccomp|apparmor/ { security = 1 }
+            line ~ /cgroup/ { cgroup = 1 }
+            line ~ /exec format error|executable file not found|exec: .*no such file/ { executable = 1 }
+            line ~ /permission denied|operation not permitted|read-only file system/ { permission = 1 }
+            line ~ /failed to create shim task|oci runtime create failed/ { launch = 1 }
+            NF { message = 1 }
+            END {
+              if (storage) print "storage";
+              else if (network) print "network-setup";
+              else if (mount) print "mount";
+              else if (security) print "security-profile";
+              else if (cgroup) print "cgroup";
+              else if (executable) print "entrypoint";
+              else if (permission) print "permission";
+              else if (launch) print "oci-launch";
+              else if (message) print "unclassified";
+              else print "none";
+            }'
+        }
+        bounded_start_error() {
+          # Drain the stream after the classification sample so attach retains
+          # its own status even if the producer sends more than 16 KiB.
+          { head -c 16384; cat >/dev/null; } | classify_start_error
+        }
         report_sandbox_failure() {
-          local phase="$1" attach="$2" state="$3" running exit_code oom stage category
+          local phase="$1" attach="$2" state="$3" daemon="$4" stderr="$5" running exit_code oom stage category
           if [[ "$state" =~ ^(true|false)\ ([0-9]{1,3})\ (true|false)$ ]]; then
             read -r running exit_code oom <<< "$state"
           else
             running=unknown exit_code=unknown oom=unknown
           fi
           case "$phase:$exit_code" in
+            startup-probe:60) stage=fixture-access ;;
             fetch:61) stage=node-version ;;
             fetch:62) stage=pnpm-version ;;
             fetch:63) stage=copy-lock-input ;;
@@ -224,14 +256,16 @@ runs:
             cli-argument|lockfile|package-integrity-or-patch|registry-denied|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
             *) category=unavailable ;;
           esac
-          printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s\n' \
-            "$phase" "$stage" "$attach" "$running" "$exit_code" "$oom" "$category" >&2
+          printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s daemon_error=%s attach_stderr=%s\n' \
+            "$phase" "$stage" "$attach" "$running" "$exit_code" "$oom" "$category" "$daemon" "$stderr" >&2
         }
         run_sandbox() {
           local phase="$1" network="$2" writable="$3" program="$4"
           shift 4
           local expected_ro
-          if [[ "$phase" == fetch ]]; then
+          local deadline=480
+          [[ "$phase" != startup-probe ]] || deadline=30
+          if [[ "$phase" == fetch || "$phase" == startup-probe ]]; then
             expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/fetch-input"               '[[$tools, "/toolchain"], [$input, "/input"]] | sort')"
           else
             expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/frontend.tar" --arg fetch "$work/fetch-output"               '[[$tools, "/toolchain"], [$input, "/source.tar"], [$fetch, "/fetch"]] | sort')"
@@ -255,18 +289,34 @@ runs:
              (([.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | [.Source, .Destination]] | sort) == $ro) and
              ([.[0].Mounts[] | select(.Type == "bind" and .RW)] |
               length == 1 and .[0].Source == $path and .[0].Destination == "/output")' >/dev/null
-          # Docker state and fixed categories are the only diagnostic exports.
-          # Never forward guest text as a GitHub workflow command.
-          local attach=0 state
-          timeout 480 docker start --attach "$fixture" >/dev/null 2>&1 || attach=$?
-          state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$fixture" 2>/dev/null)" ||
+          # Attach stderr may contain daemon or guest text; classify it in a
+          # bounded stream. The only temporary host receipt is the status.
+          local attach state daemon stderr attach_status
+          attach_status="$(mktemp "$work/attach-status.XXXXXXXX")"
+          stderr="$(
+            {
+              status=0
+              timeout "$deadline" docker start --attach "$fixture" 2>&1 >/dev/null || status=$?
+              printf '%s\n' "$status" >"$attach_status"
+            } | bounded_start_error
+          )"
+          read -r attach <"$attach_status"
+          rm -f -- "$attach_status"
+          [[ "$attach" =~ ^[0-9]{1,3}$ ]]
+          state="$(timeout 8 docker inspect --format '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$fixture" 2>/dev/null)" ||
             state=unavailable
           if [[ "$attach" != 0 || "$state" != 'false 0 false' ]]; then
-            report_sandbox_failure "$phase" "$attach" "$state"
+            daemon="$(timeout 8 docker inspect --format '{{.State.Error}}' "$fixture" 2>/dev/null | bounded_start_error)" ||
+              daemon=unavailable
+            report_sandbox_failure "$phase" "$attach" "$state" "$daemon" "$stderr"
             return 1
           fi
           retire
         }
+        run_sandbox startup-probe bridge "$work/fetch-output" '
+          test -x /toolchain/node/bin/node && test -r /input/pnpm-lock.yaml && test -w /output || exit 60
+        ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
+        echo 'Isolated frontend startup probe passed'
         run_sandbox fetch bridge "$work/fetch-output" '
           test "$(node --version)" = v26.8.2 || exit 61
           test "$(pnpm --version)" = 12.23.0 || exit 62
