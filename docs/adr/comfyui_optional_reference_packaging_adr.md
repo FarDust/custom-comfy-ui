@@ -123,8 +123,12 @@ uses the anonymous public carrier digest and preserves only CI logs and
 summary. It takes no private workflow or data as input.
 
 The workflow verifies the pinned carrier tag with the pinned public signing
-key, checks the signed release identity and published image digest, and
-verifies the shipped frontend source, review patch and lockfile. The exact
+key and checks the published release identity and image digest through the
+repository's contents-read Actions token. That token is limited to the release
+lookup step and sent only to its fixed GitHub API URL. The exact upstream
+frontend commit and tree are checked with Git and the pinned
+[GitHub web-flow verification key](https://github.com/web-flow.gpg).
+The workflow also verifies the frontend patch and lockfile. The exact
 frontend delta is supplied under its upstream GPL terms next to `COPYING`.
 Before preparing the build, the job confirms its checked-out Git HEAD
 matches the PR head or the dispatched commit. The initial log records that

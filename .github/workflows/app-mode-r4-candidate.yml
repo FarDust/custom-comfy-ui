@@ -102,26 +102,60 @@ jobs:
           test "$(git rev-parse "$carrier_ref^{commit}")" = "$CARRIER_COMMIT"
           git verify-tag --raw "$carrier_ref" 2> "$work/signer.txt"
           awk '/^\[GNUPG:\] VALIDSIG / { ok += ($NF == "1AF0DEB701E00FAAC58A16388BA5BDD9DF9E6EBD") } END { exit ok != 1 }' "$work/signer.txt"
-          curl --fail --silent --show-error --proto '=https' --max-time 30 \
-            https://api.github.com/repos/FarDust/custom-comfy-ui/releases/tags/v1.7.0 |
-            jq -e --arg carrier "$CARRIER" \
-              '.id == 479523189 and .tag_name == "v1.7.0" and .draft == false and .prerelease == false and
-               ((.body | split("\n") | map(select(. == ("docker pull " + $carrier))) | length) == 1)' >/dev/null
-          curl --fail --silent --show-error --proto '=https' --max-time 30 \
-            "https://api.github.com/repos/Comfy-Org/ComfyUI_frontend/commits/$FRONTEND_COMMIT" |
-            jq -e --arg commit "$FRONTEND_COMMIT" \
-              '.sha == $commit and .commit.verification.verified and
-               .commit.tree.sha == "335c34e6fda096a535707cb1c695acc40c202fa2"' >/dev/null
+          echo 'Verified the pinned carrier tag signature'
+          upstream_key="$GITHUB_WORKSPACE/tools/optional-reference-node/candidate/github-web-flow-signing-public.asc"
+          printf '%s  %s\n' 40ce89d21fb075092d256f9fbf62a1c19299d3282cb913d3e61d08235d0c491a \
+            "$upstream_key" | sha256sum -c -
+          gpg --batch --import "$upstream_key"
           git init -q "$work/frontend"
           git -C "$work/frontend" fetch --no-tags --depth=1 \
             https://github.com/Comfy-Org/ComfyUI_frontend.git "$FRONTEND_COMMIT"
+          test "$(git -C "$work/frontend" rev-parse FETCH_HEAD)" = "$FRONTEND_COMMIT"
+          test "$(git -C "$work/frontend" rev-parse 'FETCH_HEAD^{tree}')" = 335c34e6fda096a535707cb1c695acc40c202fa2
+          if ! git -C "$work/frontend" verify-commit --raw FETCH_HEAD 2> "$work/frontend-signer.txt" ||
+             ! awk '/^\[GNUPG:\] VALIDSIG / { ok += ($NF == "968479A1AFF927E37D1A566BB5690EEEBB952194") } END { exit ok != 1 }' "$work/frontend-signer.txt"; then
+            echo 'Pinned ComfyUI frontend commit did not verify with the expected GitHub web-flow key' >&2
+            exit 1
+          fi
+          echo 'Verified the pinned upstream frontend commit signature'
           git -C "$work/frontend" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$work/frontend" rev-parse HEAD)" = "$FRONTEND_COMMIT"
           patch="$GITHUB_WORKSPACE/tools/optional-reference-node/candidate/frontend-v1.61.13.patch"
           printf '%s  %s\n' "$FRONTEND_PATCH_SHA" "$patch" | sha256sum -c -
           git -C "$work/frontend" apply --index --whitespace=error "$patch"
           test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
           test "$(git -C "$work/frontend" hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB"
+
+      - name: Verify published carrier release metadata
+        shell: bash
+        env:
+          CARRIER_RELEASE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          : "${CARRIER_RELEASE_READ_TOKEN:?GitHub contents-read token is required}"
+          response="$APP_QA_WORK/carrier-release.json"
+          if ! status="$(
+            printf 'Authorization: Bearer %s\n' "$CARRIER_RELEASE_READ_TOKEN" |
+              env -u CARRIER_RELEASE_READ_TOKEN curl --disable --silent --show-error --proto '=https' \
+                --max-time 30 --max-redirs 0 --header @- --header 'Accept: application/vnd.github+json' \
+                --header 'X-GitHub-Api-Version: 2022-11-28' \
+                --output "$response" --write-out '%{http_code}' \
+                https://api.github.com/repos/FarDust/custom-comfy-ui/releases/tags/v1.7.0
+          )"; then
+            echo 'GitHub carrier release metadata request failed in transport (v1.7.0)' >&2
+            exit 1
+          fi
+          if [[ "$status" != 200 ]]; then
+            printf 'GitHub carrier release metadata request failed (v1.7.0, HTTP %s)\n' "$status" >&2
+            exit 1
+          fi
+          if ! jq -e --arg carrier "$CARRIER" \
+            '.id == 479523189 and .tag_name == "v1.7.0" and .draft == false and .prerelease == false and
+             ((.body | split("\n") | map(select(. == ("docker pull " + $carrier))) | length) == 1)' \
+            "$response" >/dev/null 2>&1; then
+            echo 'Published carrier release metadata did not match the pinned v1.7.0 release and image' >&2
+            exit 1
+          fi
+          echo 'Verified published carrier release metadata (v1.7.0, HTTP 200)'
 
       - name: Prepare the approved public runner and toolchain
         shell: bash
