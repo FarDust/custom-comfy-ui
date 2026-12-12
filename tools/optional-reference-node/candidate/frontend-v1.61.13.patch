@@ -1,0 +1,822 @@
+diff --git a/browser_tests/tests/linearMode.spec.ts b/browser_tests/tests/linearMode.spec.ts
+index 4386c29129e476df45a61743d5f827009f8899d7..6d7792f2ae6877fe1a1a46d49e60653b5415a04f 100644
+--- a/browser_tests/tests/linearMode.spec.ts
++++ b/browser_tests/tests/linearMode.spec.ts
+@@ -1,9 +1,14 @@
++import { zUploadImageResponse } from '@comfyorg/ingest-types/zod'
++import type { ComfyNodeDef } from '@comfyorg/object-info-parser'
++import { z } from 'zod'
++
+ import {
+   ComfyPage,
+   comfyPageFixture as test,
+   comfyExpect as expect
+ } from '@e2e/fixtures/ComfyPage'
+ import { TestIds } from '@e2e/fixtures/selectors'
++import { assetPath } from '@e2e/fixtures/utils/paths'
+ 
+ test.describe('Linear Mode', { tag: '@ui' }, () => {
+   test('Displays linear controls when app mode active', async ({
+@@ -22,6 +27,128 @@ test.describe('Linear Mode', { tag: '@ui' }, () => {
+     ).toBeVisible()
+   })
+ 
++  test('uploads and clears an optional custom image from app mode', async ({
++    comfyPage,
++    comfyFiles
++  }) => {
++    const { page } = comfyPage
++    const type = 'AppModeOptionalImageFixture'
++    const empty = 'No reference'
++    const widgetName = 'reference'
++    let emptyChoice: string | undefined = empty
++    const makeDefinition = (): ComfyNodeDef => ({
++      name: type,
++      display_name: 'Optional Image Fixture',
++      category: 'image',
++      python_module: 'custom_nodes.app_mode_fixture',
++      description: '',
++      input: {
++        required: {
++          [widgetName]: [
++            [empty],
++            {
++              default: empty,
++              image_upload: true,
++              image_upload_empty_value: emptyChoice
++            }
++          ]
++        }
++      },
++      output: ['IMAGE'],
++      output_name: ['image'],
++      output_is_list: [false],
++      output_node: false
++    })
++    await page.route('**/object_info', async (route) => {
++      const response = await route.fetch()
++      const definitions = z
++        .record(z.string(), z.unknown())
++        .parse(await response.json())
++      await route.fulfill({
++        response,
++        json: { ...definitions, [type]: makeDefinition() }
++      })
++    })
++    const previewRequests: string[] = []
++    page.on('request', (request) => {
++      const url = new URL(request.url())
++      const filename = url.searchParams.get('filename')
++      if (url.pathname.endsWith('/view') && filename !== null)
++        previewRequests.push(filename)
++    })
++
++    await comfyPage.goto()
++    await comfyPage.waitForAppReady()
++    await comfyPage.nodeOps.clearGraph()
++    await comfyPage.searchBoxV2.addNode(makeDefinition().display_name)
++    const nodeId = await page.evaluate((nodeType) => {
++      const node = window.app?.graph.nodes.find(({ type }) => type === nodeType)
++      if (!node) throw new Error('The optional upload node was not registered')
++      return String(node.id)
++    }, type)
++    const inputs: [string, string][] = [[nodeId, widgetName]]
++    await comfyPage.appMode.enterAppModeWithInputs(inputs)
++
++    const field = page.getByTestId('app-mode-widget-item')
++    const picker = field.getByTestId('drop-zone-indicator')
++    const preview = field.getByTestId('drop-zone-media')
++    await expect(picker).toBeVisible()
++    await expect(preview).toHaveCount(0)
++
++    const [chooser] = await Promise.all([
++      page.waitForEvent('filechooser'),
++      picker.click()
++    ])
++    const uploadedResponse = page.waitForResponse(
++      (response) =>
++        new URL(response.url()).pathname.endsWith('/upload/image') && response.ok()
++    )
++    await chooser.setFiles(assetPath('test_upload_image.png'))
++    const image = zUploadImageResponse.required().parse(
++      await (await uploadedResponse).json()
++    )
++    comfyFiles.deleteAfterTest({
++      filename: image.name,
++      subfolder: image.subfolder,
++      type: image.type
++    })
++    await expect(preview).toBeVisible()
++    await expect
++      .poll(() =>
++        preview.evaluate((element: HTMLImageElement) =>
++          new URL(element.src).searchParams.get('filename')
++        )
++      )
++      .toBe(image.name)
++
++    await field.getByRole('button', { name: 'Clear', exact: true }).click()
++    await expect(preview).toHaveCount(0)
++    await comfyPage.appMode.toggleAppMode()
++    await comfyPage.appMode.enterAppModeWithInputs(inputs)
++    await expect(picker).toBeVisible()
++    await expect(preview).toHaveCount(0)
++    expect(previewRequests).not.toContain(empty)
++
++    const refreshSameNode = () =>
++      page.evaluate(async (nodeType) => {
++        const app = window.app
++        const node = app?.graph.nodes.find(({ type }) => type === nodeType)
++        if (!app || !node) return false
++        return (await app.reloadNodeDefs()) && app.graph.nodes.includes(node)
++      }, type)
++
++    for (const invalidChoice of ['not-in-the-combo', undefined]) {
++      emptyChoice = invalidChoice
++      expect(await refreshSameNode()).toBe(true)
++      await expect(field).toBeVisible()
++      await expect(picker).toHaveCount(0)
++    }
++
++    emptyChoice = empty
++    expect(await refreshSameNode()).toBe(true)
++    await expect(picker).toBeVisible()
++  })
++
+   test('Workflow info section visible', async ({ comfyPage }) => {
+     await comfyPage.appMode.enterAppModeWithInputs([])
+ 
+diff --git a/packages/object-info-parser/src/schemas/nodeDefSchema.ts b/packages/object-info-parser/src/schemas/nodeDefSchema.ts
+index 983aa8977e4dfa2bd5769f17134c497530ce01eb..c8c1d52dc6020e159c464a25dbbb3a5a83c4a501 100644
+--- a/packages/object-info-parser/src/schemas/nodeDefSchema.ts
++++ b/packages/object-info-parser/src/schemas/nodeDefSchema.ts
+@@ -95,6 +95,8 @@ export const zComboInputOptions = zBaseInputOptions.extend({
+     .union([z.boolean(), z.enum(CONTROL_OPTIONS)])
+     .optional(),
+   image_upload: z.boolean().optional(),
++  /** A selectable value that represents no file in a single-image upload combo. */
++  image_upload_empty_value: z.string().optional(),
+   image_folder: RESULT_ITEM_TYPE.optional(),
+   allow_batch: z.boolean().optional(),
+   video_upload: z.boolean().optional(),
+@@ -169,6 +171,23 @@ export function isComboInputSpec(
+   return isComboInputSpecV1(inputSpec) || isComboInputSpecV2(inputSpec)
+ }
+ 
++export function getImageUploadEmptyValue(
++  options: ComboInputOptions,
++  choices: readonly (string | number)[]
++): string | undefined {
++  const emptyValue = options.image_upload_empty_value
++  if (
++    options.image_upload === true &&
++    !options.allow_batch &&
++    !options.video_upload &&
++    !options.audio_upload &&
++    emptyValue?.trim() &&
++    choices.includes(emptyValue)
++  ) {
++    return emptyValue
++  }
++}
++
+ export function isMediaUploadComboInput(inputSpec: InputSpec): boolean {
+   const [inputName, inputOptions] = inputSpec
+   if (!inputOptions) return false
+diff --git a/src/components/builder/useLoaderDropIndicator.test.ts b/src/components/builder/useLoaderDropIndicator.test.ts
+index e488b73b6e4a7b6eef173329c1fce28b1d3e8141..2648f498adddea1ccd8c0e9a99a401c87b76d995 100644
+--- a/src/components/builder/useLoaderDropIndicator.test.ts
++++ b/src/components/builder/useLoaderDropIndicator.test.ts
+@@ -1,23 +1,33 @@
+ import { fromAny } from '@total-typescript/shoehorn'
+ import { beforeEach, describe, expect, it, vi } from 'vitest'
+ 
++import { setNativeImageUpload } from '@/composables/node/optionalImageUpload'
+ import type { LGraphNode } from '@/lib/litegraph/src/litegraph'
+ import type { IBaseWidget } from '@comfyorg/graph-model/widgets'
+ import { api } from '@/scripts/api'
+ import { app } from '@/scripts/app'
++import type { InputSpec } from '@comfyorg/object-info-parser/schemas/nodeDefSchemaV2'
+ import type { WidgetState } from '@comfyorg/graph-model/widgetState'
+ import { widgetId } from '@comfyorg/graph-model/widgetId'
+ import { toNodeId } from '@comfyorg/graph-model/nodeId'
+ 
+ import { getLoaderDropIndicator } from './useLoaderDropIndicator'
+ 
++const nodeDefs = vi.hoisted(() => ({
++  getInputSpecForWidget: vi.fn<() => InputSpec | undefined>()
++}))
++
+ vi.mock(import('@/platform/distribution/types'), () => ({ isCloud: false }))
++vi.mock<unknown>(import('@/stores/nodeDefStore'), () => ({
++  useNodeDefStore: () => nodeDefs
++}))
+ 
+ vi.mock(import('@/scripts/api'))
+ 
+ vi.mock(import('@/scripts/app'))
+ 
+ beforeEach(() => {
++  nodeDefs.getInputSpecForWidget.mockReset()
+   vi.mocked(api.apiURL).mockImplementation(
+     (route) => `http://localhost:8188/api${route}`
+   )
+@@ -57,6 +67,118 @@ describe('getLoaderDropIndicator', () => {
+     expect(getLoaderDropIndicator(node, imageId, options)).toBeUndefined()
+   })
+ 
++  it('does not call a custom widget named upload without a native binding', () => {
++    const unrelatedCallback = vi.fn()
++    const node = makeNode('CustomLoader', [
++      makeWidget('upload', unrelatedCallback)
++    ])
++
++    expect(getLoaderDropIndicator(node, imageId, options)).toBeUndefined()
++    expect(unrelatedCallback).not.toHaveBeenCalled()
++  })
++
++  it('reuses the native picker and only previews the custom selected file', () => {
++    const unrelatedCallback = vi.fn()
++    const widget = makeWidget('image')
++    const node = makeNode('CustomLoader', [
++      widget,
++      makeWidget('upload', unrelatedCallback)
++    ])
++    const openFileSelection = vi.fn()
++    const clearSelection = vi.fn()
++    setNativeImageUpload(node, {
++      widget,
++      openFileSelection,
++      clearSelection
++    })
++    nodeDefs.getInputSpecForWidget.mockReturnValue({
++      name: 'image',
++      type: 'COMBO',
++      image_upload: true,
++      image_upload_empty_value: 'Unselected',
++      options: ['Unselected']
++    })
++    expect(getLoaderDropIndicator(node, videoId, options)).toBeUndefined()
++
++    const empty = getLoaderDropIndicator(node, imageId, {
++      ...options,
++      mobile: true,
++      widgetValueStore: makeWidgetValueStore('Unselected')
++    })
++    expect(empty?.ariaLabel).toBe('linearMode.dragAndDropImage')
++    expect(empty?.mediaUrl).toBeUndefined()
++    empty?.onClick()
++    expect(openFileSelection).toHaveBeenCalledOnce()
++    expect(unrelatedCallback).not.toHaveBeenCalled()
++
++    const selected = getLoaderDropIndicator(node, imageId, {
++      ...options,
++      widgetValueStore: makeWidgetValueStore('subfolder/photo.png [temp]')
++    })
++    expect(selected?.mediaUrl).toBe(
++      'http://localhost:8188/api/view?filename=photo.png&subfolder=subfolder&type=temp&preview=webp'
++    )
++    expect(selected?.onMaskEdit).toBeUndefined()
++    selected?.onClear?.()
++    expect(clearSelection).toHaveBeenCalledOnce()
++    expect(clearSelection).toHaveBeenCalledWith('Unselected')
++  })
++
++  it('rechecks invalid and absent metadata on the same live native widget', () => {
++    const widget = makeWidget('image')
++    const node = makeNode('CustomLoader', [widget])
++    const openFileSelection = vi.fn()
++    const clearSelection = vi.fn()
++    setNativeImageUpload(node, { widget, openFileSelection, clearSelection })
++    const def: InputSpec = {
++      name: 'image',
++      type: 'COMBO',
++      image_upload: true,
++      image_upload_empty_value: 'Unselected',
++      options: ['Unselected']
++    }
++    nodeDefs.getInputSpecForWidget.mockReturnValue(def)
++    const original = getLoaderDropIndicator(node, imageId, options)
++    expect(original).toBeDefined()
++
++    nodeDefs.getInputSpecForWidget.mockReturnValue({
++      ...def,
++      options: ['photo.png']
++    })
++    expect(getLoaderDropIndicator(node, imageId, options)).toBeUndefined()
++    original?.onClick()
++    original?.onClear?.()
++    expect(openFileSelection).not.toHaveBeenCalled()
++    expect(clearSelection).not.toHaveBeenCalled()
++
++    nodeDefs.getInputSpecForWidget.mockReturnValue({
++      ...def,
++      image_upload_empty_value: undefined
++    })
++    expect(getLoaderDropIndicator(node, imageId, options)).toBeUndefined()
++
++    nodeDefs.getInputSpecForWidget.mockReturnValue({
++      ...def,
++      image_upload_empty_value: 'No file',
++      options: ['No file']
++    })
++    const refreshed = getLoaderDropIndicator(node, imageId, {
++      ...options,
++      widgetValueStore: makeWidgetValueStore('No file')
++    })
++    expect(refreshed).toBeDefined()
++    expect(refreshed?.mediaUrl).toBeUndefined()
++    original?.onClear?.()
++    refreshed?.onClear?.()
++    refreshed?.onClick()
++    expect(clearSelection).toHaveBeenCalledOnce()
++    expect(clearSelection).toHaveBeenCalledWith('No file')
++    expect(openFileSelection).toHaveBeenCalledOnce()
++
++    setNativeImageUpload(node, undefined)
++    expect(getLoaderDropIndicator(node, imageId, options)).toBeUndefined()
++  })
++
+   it('builds an image preview for LoadImage with a selected file', () => {
+     const node = makeNode('LoadImage', [makeWidget('image')])
+ 
+diff --git a/src/components/builder/useLoaderDropIndicator.ts b/src/components/builder/useLoaderDropIndicator.ts
+index 5142c038b9a9a1bb44ccead71d6b64e1e0acfbe4..c66db3edf872adbd174b5949afeff90d84bccb66 100644
+--- a/src/components/builder/useLoaderDropIndicator.ts
++++ b/src/components/builder/useLoaderDropIndicator.ts
+@@ -1,3 +1,4 @@
++import { getOptionalImageUpload } from '@/composables/node/optionalImageUpload'
+ import type { LGraphNode } from '@/lib/litegraph/src/LGraphNode'
+ import { iconForMediaType } from '@/platform/assets/utils/mediaIconUtil'
+ import { appendCloudResParam } from '@/platform/distribution/cloudPreviewUtil'
+@@ -18,7 +19,9 @@ export interface LoaderDropIndicator {
+   mediaUrl: string | undefined
+   mediaType: LoaderMediaType
+   label: string | undefined
++  ariaLabel?: string
+   onClick: () => void
++  onClear?: () => void
+   onMaskEdit: (() => void) | undefined
+ }
+ 
+@@ -30,10 +33,8 @@ interface LoaderMediaConfig {
+ }
+ 
+ /**
+- * Native loader node types that upload/select a single media file. App mode
+- * only renders widgets, so these types are hard-coded here to get the same
+- * inline preview as the normal editor. See FE-1344 for the long-term plan of
+- * making the preview part of the selection widget itself.
++ * Keep the historical behavior of the built-in media nodes. Optional image
++ * widgets can opt in through the native upload registration instead.
+  */
+ const LOADER_MEDIA_CONFIG: Partial<Record<string, LoaderMediaConfig>> = {
+   LoadImage: {
+@@ -55,11 +56,10 @@ const LOADER_MEDIA_CONFIG: Partial<Record<string, LoaderMediaConfig>> = {
+ 
+ function buildMediaUrl(
+   mediaType: LoaderMediaType,
+-  filename: string,
+-  subfolder: string,
+-  type: string,
++  fileValue: string,
+   previewRevision?: (filename: string) => number
+ ) {
++  const { filename, subfolder, type } = parseImageWidgetValue(fileValue)
+   if (!filename) return undefined
+ 
+   const params = new URLSearchParams({ filename, subfolder, type })
+@@ -71,11 +71,6 @@ function buildMediaUrl(
+   return api.apiURL(`/view?${params}${previewParam}`)
+ }
+ 
+-/**
+- * Builds the App mode drop-zone preview for native loader nodes
+- * (`LoadImage`, `LoadVideo`, `LoadAudio`). Returns `undefined` for any other
+- * node type.
+- */
+ export function getLoaderDropIndicator(
+   node: LGraphNode,
+   id: WidgetId,
+@@ -87,34 +82,42 @@ export function getLoaderDropIndicator(
+     previewRevision?: (filename: string) => number
+   }
+ ): LoaderDropIndicator | undefined {
+-  const config = LOADER_MEDIA_CONFIG[node.type]
+-  if (!config) return undefined
+-  if (parseWidgetId(id).name !== config.widgetName) return undefined
++  const widgetName = parseWidgetId(id).name
++  const stockLoader = LOADER_MEDIA_CONFIG[node.type]
++  const optionalUpload = stockLoader
++    ? undefined
++    : getOptionalImageUpload(node, widgetName)
++  if (stockLoader ? widgetName !== stockLoader.widgetName : !optionalUpload)
++    return undefined
+ 
+-  const stringValue = extractWidgetStringValue(
+-    options.widgetValueStore.getWidget(id)?.value
++  const mediaType = stockLoader?.mediaType ?? 'image'
++  const label = options.label(
++    stockLoader?.labelKey ?? 'linearMode.dragAndDropImage'
+   )
+-  const { filename, subfolder, type } = stringValue
+-    ? parseImageWidgetValue(stringValue)
+-    : { filename: '', subfolder: '', type: 'input' }
+ 
+-  const mediaUrl = buildMediaUrl(
+-    config.mediaType,
+-    filename,
+-    subfolder,
+-    type,
+-    options.previewRevision
++  const stringValue = extractWidgetStringValue(
++    options.widgetValueStore.getWidget(id)?.value
+   )
++  const mediaUrl =
++    stringValue && stringValue !== optionalUpload?.emptyValue
++      ? buildMediaUrl(mediaType, stringValue, options.previewRevision)
++      : undefined
+ 
+   return {
+-    iconClass: iconForMediaType(config.mediaType),
++    iconClass: iconForMediaType(mediaType),
+     mediaUrl,
+-    mediaType: config.mediaType,
+-    label: options.mobile ? undefined : options.label(config.labelKey),
+-    onClick: () =>
+-      node.widgets?.find((w) => w.name === 'upload')?.callback?.(undefined),
++    mediaType,
++    label: options.mobile ? undefined : label,
++    ...(optionalUpload && {
++      ariaLabel: label,
++      onClear: optionalUpload.clearSelection
++    }),
++    onClick:
++      optionalUpload?.openFileSelection ??
++      (() =>
++        node.widgets?.find((w) => w.name === 'upload')?.callback?.(undefined)),
+     onMaskEdit:
+-      config.mediaType === 'image' && mediaUrl
++      stockLoader?.mediaType === 'image' && mediaUrl
+         ? () => options.onMaskEdit(node)
+         : undefined
+   }
+diff --git a/src/composables/node/optionalImageUpload.ts b/src/composables/node/optionalImageUpload.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bffa8e30720182434d34a54770b8a8d45161f446
+--- /dev/null
++++ b/src/composables/node/optionalImageUpload.ts
+@@ -0,0 +1,61 @@
++import type { LGraphNode } from '@/lib/litegraph/src/LGraphNode'
++import { useNodeDefStore } from '@/stores/nodeDefStore'
++import type { IBaseWidget } from '@comfyorg/graph-model/widgets'
++import { getImageUploadEmptyValue } from '@comfyorg/object-info-parser'
++import { isComboInputSpec } from '@comfyorg/object-info-parser/schemas/nodeDefSchemaV2'
++
++interface NativeImageUpload {
++  widget: IBaseWidget
++  openFileSelection: () => void
++  clearSelection: (emptyValue: string) => void
++}
++
++const nativeImageUploads = new WeakMap<LGraphNode, NativeImageUpload>()
++
++export function setNativeImageUpload(
++  node: LGraphNode,
++  upload: NativeImageUpload | undefined
++): void {
++  if (upload) nativeImageUploads.set(node, upload)
++  else nativeImageUploads.delete(node)
++}
++
++// Definition refresh updates the store without replacing existing graph nodes.
++export function getOptionalImageUploadEmptyValue(
++  node: LGraphNode,
++  widgetName: string
++): string | undefined {
++  const upload = nativeImageUploads.get(node)
++  if (
++    upload?.widget.name !== widgetName ||
++    !node.widgets?.includes(upload.widget)
++  )
++    return undefined
++
++  const spec = useNodeDefStore().getInputSpecForWidget(node, widgetName)
++  if (!spec || !isComboInputSpec(spec) || spec.isOptional) return undefined
++  return getImageUploadEmptyValue(spec, spec.options ?? [])
++}
++
++export function getOptionalImageUpload(
++  node: LGraphNode,
++  widgetName: string
++) {
++  const upload = nativeImageUploads.get(node)
++  const emptyValue = getOptionalImageUploadEmptyValue(node, widgetName)
++  if (!upload || emptyValue === undefined) return undefined
++
++  const isCurrent = () =>
++    nativeImageUploads.get(node) === upload &&
++    getOptionalImageUploadEmptyValue(node, widgetName) === emptyValue
++
++  return {
++    emptyValue,
++    openFileSelection: () => {
++      if (isCurrent()) upload.openFileSelection()
++    },
++    clearSelection: () => {
++      if (isCurrent()) upload.clearSelection(emptyValue)
++    }
++  }
++}
+diff --git a/src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts b/src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts
+index e321087971b68b854a20d65c0229a8576e7aa8ce..281c2cb7fe73160ae79f90734fce5516429eddaa 100644
+--- a/src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts
++++ b/src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts
+@@ -402,6 +402,33 @@ describe('scanNodeMediaCandidates', () => {
+     ])
+   })
+ 
++  it('excludes the declared no-file choice from asset lookup but retains stale files', () => {
++    const empty = 'Unselected'
++    const type = 'OptionalImageLoader'
++    useNodeDefStore().addNodeDef({
++      ...createMediaNodeDef(type, 'image', 'image_upload'),
++      input: {
++        required: {
++          image: [
++            [empty],
++            { image_upload: true, image_upload_empty_value: empty }
++          ]
++        }
++      }
++    })
++    const widget = makeMediaCombo('image', empty, [empty])
++    const node = makeMediaNode(1, type, [widget])
++    const graph = makeGraph([node])
++    vi.mocked(useFeatureFlags().flags).assetsEnabled = true
++
++    expect(scanNodeMediaCandidates(graph, node)).toEqual([])
++
++    widget.value = 'missing.png'
++    expect(scanNodeMediaCandidates(graph, node)).toEqual([
++      expect.objectContaining({ name: 'missing.png', isMissing: undefined })
++    ])
++  })
++
+   it('reports a custom node whose input spec declares a media upload', () => {
+     useNodeDefStore().addNodeDef(
+       createMediaNodeDef('ThirdPartyVideoLoader', 'clip', 'video_upload')
+diff --git a/src/platform/workflowErrors/missingMedia/missingMediaScan.ts b/src/platform/workflowErrors/missingMedia/missingMediaScan.ts
+index d46cde53bde1eb6b4322703db958029a29a2c87c..1d1525702c0235f52ec1cc399de2d5ec02ce7f82 100644
+--- a/src/platform/workflowErrors/missingMedia/missingMediaScan.ts
++++ b/src/platform/workflowErrors/missingMedia/missingMediaScan.ts
+@@ -8,6 +8,7 @@ import {
+ } from '@/core/graph/subgraph/resolveConcretePromotedWidget'
+ import { resolvePromotedWidgetSource } from '@/core/graph/subgraph/resolvePromotedWidgetSource'
+ import { resolveWidgetValueAsset } from '@/platform/assets/integration/resolveWidgetValueAsset'
++import { getImageUploadEmptyValue } from '@comfyorg/object-info-parser'
+ import { isComboInputSpec } from '@comfyorg/object-info-parser/schemas/nodeDefSchemaV2'
+ import type { InputSpec as InputSpecV2 } from '@comfyorg/object-info-parser/schemas/nodeDefSchemaV2'
+ import { useNodeDefStore } from '@/stores/nodeDefStore'
+@@ -110,14 +111,20 @@ export function scanNodeMediaCandidates(
+   for (const widget of node.widgets) {
+     if (!isComboWidget(widget)) continue
+ 
+-    const mediaType = mediaTypeFromSpec(
+-      nodeDefStore.getInputSpecForWidget(node, widget.name)
+-    )
++    const spec = nodeDefStore.getInputSpecForWidget(node, widget.name)
++    const mediaType = mediaTypeFromSpec(spec)
+     if (!mediaType) continue
+     if (!isEditableValueOwner(node, widget)) continue
+ 
+     const value = widget.value
+     if (typeof value !== 'string' || !value.trim()) continue
++    if (
++      spec &&
++      isComboInputSpec(spec) &&
++      spec.image_upload_empty_value !== undefined &&
++      value === getImageUploadEmptyValue(spec, resolveComboValues(widget))
++    )
++      continue
+     if (!includeTemp && parseAnnotatedPath(value).rootFolder === 'temp')
+       continue
+ 
+diff --git a/src/renderer/extensions/linearMode/DropZone.vue b/src/renderer/extensions/linearMode/DropZone.vue
+index 1b82581b9a1b6822eec3a703a790a8b60862fbdf..b627f5a66f8e73f0bf56c8193c00b60d7309adbc 100644
+--- a/src/renderer/extensions/linearMode/DropZone.vue
++++ b/src/renderer/extensions/linearMode/DropZone.vue
+@@ -19,12 +19,14 @@ const {
+   onDragOver?: (e: DragEvent) => boolean
+   onDragDrop?: (e: DragEvent) => Promise<boolean> | boolean
+   dropIndicator?: {
++    ariaLabel?: string
+     iconClass?: string
+     mediaUrl?: string
+     mediaType?: 'image' | 'video' | 'audio'
+     label?: string
+     onClick?: (e: MouseEvent) => void
+     onMaskEdit?: () => void
++    onClear?: () => void
+   }
+   forceHovered?: boolean
+ }>()
+@@ -92,7 +94,9 @@ const indicatorTag = computed(() =>
+         :is="indicatorTag"
+         :type="indicatorTag === 'button' ? 'button' : undefined"
+         :aria-label="
+-          indicatorTag === 'button' ? dropIndicator.label : undefined
++            indicatorTag === 'button'
++              ? (dropIndicator.ariaLabel ?? dropIndicator.label)
++              : undefined
+         "
+         data-slot="drop-zone-indicator"
+         data-testid="drop-zone-indicator"
+@@ -118,6 +122,7 @@ const indicatorTag = computed(() =>
+         :media-url="dropIndicator.mediaUrl"
+         :label="dropIndicator.label"
+         :on-mask-edit="dropIndicator.onMaskEdit"
++          :on-clear="dropIndicator.onClear"
+       />
+     </div>
+   </div>
+diff --git a/src/renderer/extensions/linearMode/DropZoneMediaActions.vue b/src/renderer/extensions/linearMode/DropZoneMediaActions.vue
+index 1112a46b58495fc2102efe83588f00ceb76946dd..14e45a39b528675787126dbb5beb1a59cd6f1256 100644
+--- a/src/renderer/extensions/linearMode/DropZoneMediaActions.vue
++++ b/src/renderer/extensions/linearMode/DropZoneMediaActions.vue
+@@ -5,10 +5,11 @@ import { useI18n } from 'vue-i18n'
+ import Button from '@comfyorg/design-system/button/Button'
+ import ImageLightbox from '@comfyorg/design-system/media/ImageLightbox'
+ 
+-const { mediaUrl, label, onMaskEdit } = defineProps<{
++const { mediaUrl, label, onMaskEdit, onClear } = defineProps<{
+   mediaUrl: string
+   label?: string
+   onMaskEdit?: () => void
++  onClear?: () => void
+ }>()
+ 
+ const { t } = useI18n()
+@@ -16,8 +17,19 @@ const lightboxOpen = ref(false)
+ </script>
+ <template>
+   <div
+-    class="absolute top-2 right-5 z-10 flex gap-1 text-background opacity-0 transition-opacity duration-200 group-focus-within/dropzone:opacity-100 group-hover/dropzone:opacity-100"
++    class="absolute top-2 right-5 z-10 flex gap-1 text-background transition-opacity duration-200 group-focus-within/dropzone:opacity-100 group-hover/dropzone:opacity-100"
++    :class="onClear ? 'opacity-100' : 'opacity-0'"
+   >
++    <Button
++      v-if="onClear"
++      variant="inverted"
++      size="icon"
++      :aria-label="t('g.clear')"
++      :title="t('g.clear')"
++      @click.stop="onClear()"
++    >
++      <i class="icon-[lucide--x]" />
++    </Button>
+     <Button
+       v-if="onMaskEdit"
+       variant="inverted"
+diff --git a/src/renderer/extensions/vueNodes/widgets/components/WidgetSelect.vue b/src/renderer/extensions/vueNodes/widgets/components/WidgetSelect.vue
+index df05ffd24ac5fb9d972b30ce4c37384ed1430616..b8785df9a5fb737ab1b7211a9e42265feb78c670 100644
+--- a/src/renderer/extensions/vueNodes/widgets/components/WidgetSelect.vue
++++ b/src/renderer/extensions/vueNodes/widgets/components/WidgetSelect.vue
+@@ -45,6 +45,7 @@ import {
+ } from '@/renderer/extensions/vueNodes/widgets/widgetEntity'
+ import { parseComboSpecDescriptor } from '@/renderer/extensions/vueNodes/widgets/utils/comboSpecDescriptor'
+ import type { ResultItemType } from '@comfyorg/api-client/resultItemTypeSchema'
++import { getImageUploadEmptyValue } from '@comfyorg/object-info-parser'
+ import { isComboInputSpec } from '@comfyorg/object-info-parser/schemas/nodeDefSchemaV2'
+ import type { ComboInputSpec } from '@comfyorg/object-info-parser/schemas/nodeDefSchemaV2'
+ import type { WidgetValue } from '@comfyorg/graph-model/widgetValue'
+@@ -76,8 +77,17 @@ const isAssetMode = computed(
+ )
+ 
+ const assetKind = computed(() => specDescriptor.value.kind)
++const hasEmptyImageChoice = computed(() => {
++  const spec = comboSpec.value
++  return (
++    spec !== undefined &&
++    getImageUploadEmptyValue(spec, spec.options ?? []) !== undefined
++  )
++})
+ const isDropdownUIWidget = computed(
+-  () => isAssetMode.value || assetKind.value !== 'unknown'
++  () =>
++    !hasEmptyImageChoice.value &&
++    (isAssetMode.value || assetKind.value !== 'unknown')
+ )
+ const allowUpload = computed(() => specDescriptor.value.allowUpload)
+ const uploadFolder = computed<ResultItemType>(() => {
+diff --git a/src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.ts b/src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.ts
+index 95e82447f7c4602a881ae2c433c36d781bc64b2c..114e0b58fd6f0675f1cb995e979988289c6a3a58 100644
+--- a/src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.ts
++++ b/src/renderer/extensions/vueNodes/widgets/composables/useImageUploadWidget.ts
+@@ -1,4 +1,8 @@
+ import { LiteGraph } from '@/lib/litegraph/src/litegraph'
++import {
++  getOptionalImageUploadEmptyValue,
++  setNativeImageUpload
++} from '@/composables/node/optionalImageUpload'
+ import { useNodeImage, useNodeVideo } from '@/composables/node/useNodeImage'
+ import { useNodeImageUpload } from '@/composables/node/useNodeImageUpload'
+ import { t } from '@/i18n'
+@@ -72,12 +76,37 @@ export const useImageUploadWidget = () => {
+     if (!fileComboWidget) {
+       throw new Error(`Widget "${imageInputName}" not found on node`)
+     }
++    const isSingleImageUpload =
++      inputOptions.image_upload === true &&
++      !isVideo &&
++      !inputOptions.audio_upload &&
++      !allow_batch
+     function formatPath(value: string | ResultItem) {
+       return typeof value === 'string'
+         ? createAnnotatedPath(value, { rootFolder: image_folder })
+         : createAnnotatedPath(value)
+     }
+ 
++    const commitFileValue = (newValue: ImageUploadComboWidget['value']) => {
++      const oldValue = fileComboWidget.value
++      fileComboWidget.value = newValue
++      fileComboWidget.callback?.(newValue)
++      node.onWidgetChanged?.(imageInputName, newValue, oldValue, fileComboWidget)
++      useWorkflowStore().activeWorkflow?.changeTracker.captureCanvasState()
++    }
++
++    function updateNodePreview(value: ImageUploadComboWidget['value']) {
++      if (
++        isSingleImageUpload &&
++        typeof value === 'string' &&
++        value === getOptionalImageUploadEmptyValue(node, imageInputName)
++      ) {
++        nodeOutputStore.removeNodeOutputsForNode(node)
++      } else {
++        nodeOutputStore.setNodeOutputs(node, String(value), { isAnimated })
++      }
++    }
++
+     // Setup file upload handling
+     let rollback: (() => void) | undefined
+     const { openFileSelection } = useNodeImageUpload(node, {
+@@ -106,21 +135,23 @@ export const useImageUploadWidget = () => {
+           addToComboValues(fileComboWidget, path)
+         })
+ 
+-        const newValue = allow_batch ? annotated : annotated[0]
+-        const oldValue = fileComboWidget.value
+-
+-        fileComboWidget.value = newValue
+-        fileComboWidget.callback?.(newValue)
+-        node.onWidgetChanged?.(
+-          fileComboWidget.name,
+-          newValue,
+-          oldValue,
+-          fileComboWidget
+-        )
+-        useWorkflowStore().activeWorkflow?.changeTracker.captureCanvasState()
++        commitFileValue(allow_batch ? annotated : annotated[0])
+       }
+     })
+ 
++    setNativeImageUpload(
++      node,
++      isSingleImageUpload
++        ? {
++            widget: fileComboWidget,
++            openFileSelection,
++            clearSelection: (emptyValue) => {
++              if (!node.isUploading) commitFileValue(emptyValue)
++            }
++          }
++        : undefined
++    )
++
+     // Create the button widget for selecting the files
+     const uploadWidget = node.addWidget(
+       'button',
+@@ -138,9 +169,7 @@ export const useImageUploadWidget = () => {
+     // Add our own callback to the combo widget to render an image when it changes
+     fileComboWidget.callback = function () {
+       node.imgs = undefined
+-      nodeOutputStore.setNodeOutputs(node, String(fileComboWidget.value), {
+-        isAnimated
+-      })
++      updateNodePreview(fileComboWidget.value)
+       showCanvasPreview()
+       node.graph?.setDirtyCanvas(true)
+     }
+@@ -154,11 +183,7 @@ export const useImageUploadWidget = () => {
+         | number
+         | null
+         | undefined
+-      if (fileValue != null) {
+-        nodeOutputStore.setNodeOutputs(node, String(fileValue), {
+-          isAnimated
+-        })
+-      }
++      if (fileValue != null) updateNodePreview(fileValue)
+       showCanvasPreview()
+     })
+ 
