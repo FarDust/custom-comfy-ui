@@ -12,9 +12,16 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from comfy_output_gallery.adapters.catalog_mount import mount_entry, read_mountinfo
+from comfy_output_gallery.adapters.catalog_recovery import (
+    initialize_catalog,
+    pin_destination,
+)
+from comfy_output_gallery.composition import MountedCatalogSettings
 from PIL import features
 
 ROOT = Path("/stable-diffusion")
+CATALOG = Path("/gallery-smoke-catalog")
 EXTENSION = "comfy_output_gallery"
 JS_NAME = "scoped-output-gallery.js"
 CSS_NAME = "scoped-output-gallery.css"
@@ -70,11 +77,29 @@ def main() -> None:
 
         if os.environ["COMFY_OUTPUT_GALLERY_ENABLED"] != "false":
             raise RuntimeError("The packaged gallery feature must default to false")
+        mount = mount_entry(read_mountinfo(), CATALOG)
+        if CATALOG.stat().st_uid != os.geteuid() or any(CATALOG.iterdir()):
+            raise RuntimeError("Gallery packaging smoke requires its own empty volume")
+        CATALOG.chmod(0o700)
+        database = CATALOG / "gallery.sqlite"
+        settings = MountedCatalogSettings(
+            output_root=output,
+            database_path=database,
+            catalog_mount=CATALOG,
+            catalog_mount_root=mount.root,
+            catalog_mount_source=mount.source,
+            catalog_filesystem=mount.filesystem,
+        )
+        initialize_catalog(database, pin_destination(database, settings.verify_mount))
         gallery_env = {
             **os.environ,
             "COMFY_OUTPUT_GALLERY_ENABLED": "true",
             "COMFY_OUTPUT_GALLERY_OUTPUT_ROOT": str(output),
-            "COMFY_OUTPUT_GALLERY_DATABASE_PATH": str(user / "gallery.sqlite"),
+            "COMFY_OUTPUT_GALLERY_DATABASE_PATH": str(database),
+            "COMFY_OUTPUT_GALLERY_CATALOG_MOUNT": str(CATALOG),
+            "COMFY_OUTPUT_GALLERY_CATALOG_MOUNT_ROOT": mount.root,
+            "COMFY_OUTPUT_GALLERY_CATALOG_MOUNT_SOURCE": mount.source,
+            "COMFY_OUTPUT_GALLERY_CATALOG_FILESYSTEM": mount.filesystem,
             "COMFY_OUTPUT_GALLERY_ISSUER": "https://keycloak.example.invalid/realms/staging",
             "COMFY_OUTPUT_GALLERY_JWKS_URI": (
                 "https://keycloak.example.invalid/realms/staging/protocol/openid-connect/certs"
@@ -123,9 +148,9 @@ def main() -> None:
                     time.sleep(0.25)
                     continue
                 if status == 200:
-                    if not (user / "gallery.sqlite").is_file():
+                    if not database.is_file():
                         raise RuntimeError(
-                            "The gallery catalog did not initialize inside the isolated user directory"
+                            "The pre-initialized gallery catalog is absent from the isolated mount"
                         )
                     print(json.dumps(verify_http(local)))
                     return

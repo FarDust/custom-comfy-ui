@@ -14,6 +14,29 @@ Historical membership comes from an operator-attested manifest tied to the verif
 
 Use Python's SQLite for the catalog, with an indexed owner and stable keyset pagination. Put the database on a persistent POSIX mount. Keep the application independent of PromptQueue and filesystem listing on the request path. Limits apply to page sizes, import file counts, decoded image size and response sizes. During import, Pillow renders a 320-pixel bounded WebP thumbnail from the same SHA-256-verified bytes as the registered output. Store derivatives in an additive catalog table so earlier asset IDs remain stable. List queries read thumbnail availability without transferring thumbnail blobs. The panel fetches derivatives and requests the original on open. Missing or replaced originals return 404, and an existing derivative remains the previously verified owner's snapshot.
 
+### Activation and catalog recovery
+
+An enabled gallery checks the exact mount path, filesystem root and source against
+Linux mount information before opening SQLite. The dedicated mount and its
+filesystem must both be writable. The database is an existing regular file
+directly under the catalog mount, outside the image mount. SQLite URI mode
+`rw` and a full SQLite schema fingerprint and version check prevent activation against a missing, blank or incompatible file. Every connection verifies the original mount instance and regular-file identity before and after opening. A separate mount over the catalog basename or its SQLite sidecars also fails preflight. The effective service user must own the directory and files, with no group or other access. The checks allow same-authority regular SQLite WAL or journal files during normal operation and reject foreign files. Read methods open read-only connections. Schema changes are restricted to explicit initialization, supported legacy migration while stopped, or restore.
+
+Initialization and restore are explicit CLI operations. SQLite's online backup
+API creates a new snapshot in a separately owned directory. Restore stages the
+input from a held private regular-file descriptor while retaining the approved scratch directory identity. It verifies the staged copy's approved SHA-256 and checks SQLite integrity and foreign keys before publishing it. Initialization, backup and restore reject pre-existing SQLite sidecars at their destinations. Publication fsyncs the verified staged file and links that held inode through Linux procfs `linkat` to refuse both a swapped source pathname and destination replacement. The Linux publisher fsyncs the directory after it links the new name.
+The backup and digest are staging evidence. Independent custody, restore and
+placement remain operational gates. The same pathname on a replacement worker does not establish that it has the approved mount or data.
+
+Normal reads first open the catalog read-only. If SQLite reports `SQLITE_READONLY_ROLLBACK`, the live gallery and online backup may let SQLite recover the existing database through a non-creating writable connection. They recheck the configured mount, database identity and private regular rollback journal first. On success they validate the recovered schema and reopen read-only. SQLite can remove the journal after successful rollback, including when the subsequent application schema check fails. A custody failure stops before writable recovery. A supplied restore snapshot stays read-only and any adjacent journal blocks restore.
+
+Before in-place migration, `backup-catalog --legacy` and `restore-catalog --legacy` provide a version-preserving rollback pair for the recognized v0 schemas. Both verify the full schema, SQLite integrity and foreign keys. Rehearsal restores to a fresh independently approved catalog. The expected backing on the current worker is a separately approved ext4 volume. This boundary covers different unprivileged local users and accidental storage drift. Coordinated maintenance must stop the gallery before a privileged operator changes the mount or DB identity. Version 0 does not pass normal activation checks. An operator can preserve that rollback artifact without making it current.
+
+Startup creation was rejected because a misplaced or recreated volume could
+appear to be a healthy empty gallery. Filesystem copies of a live SQLite
+database were rejected because concurrent transactions can make them
+inconsistent. Gallery-specific Keycloak authorization is a separate gate.
+
 ## Alternatives
 
 - Enable native Assets. Native seeding and its SQLite query layer are operationally simpler. Their global ownership model would enumerate data across ComfyUI profiles and expose the native asset mutation routes.

@@ -314,6 +314,7 @@ def verify_gallery_packaging(image: str, timeout: float) -> dict[str, object]:
         [
             "docker", "run", "--rm", "--network", "none", "--entrypoint", "python",
             "--mount", f"type=bind,src={probe},dst=/tmp/stock_comfy_probe.py,readonly",
+            "--mount", "type=volume,dst=/gallery-smoke-catalog",
             image, "/tmp/stock_comfy_probe.py",
         ],
         timeout=timeout,
