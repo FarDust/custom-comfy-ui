@@ -164,15 +164,22 @@ def test_pr_workflow_grants_no_oidc_token_and_separates_publish() -> None:
 
     branch_job = deploy["jobs"]["publish-branch-images"]
     assert branch_job["if"] == "${{ github.event_name != 'pull_request' }}"
-    assert branch_job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert branch_job["permissions"] == {"contents": "read", "actions": "read", "id-token": "write"}
     assert branch_job["with"]["checkout_ref"] == "${{ github.sha }}"
 
 
 def test_reusable_publish_smokes_before_auth_and_pushes_verified_image() -> None:
     reusable = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "reusable-build.yml").read_text(encoding="utf-8"))
     assert "concurrency" not in reusable, "concurrency must be on job level, not workflow_call top level"
-    job = reusable["jobs"]["build-and-push"]
-    assert job["concurrency"]["cancel-in-progress"] is False
+    job = reusable["jobs"]["qualify"]
+    verifier = reusable["jobs"]["verify-packet"]
+    publisher = reusable["jobs"]["publish"]
+    assert publisher["concurrency"]["cancel-in-progress"] is False
+    assert job["permissions"] == {"contents": "read"}
+    assert verifier["permissions"] == {"contents": "read", "actions": "read"}
+    assert verifier["needs"] == "qualify"
+    assert publisher["permissions"] == {"actions": "read", "id-token": "write"}
+    assert publisher["needs"] == "verify-packet"
 
     wc = reusable[True]["workflow_call"]
     assert "allow_overwrite" not in wc["inputs"]
@@ -181,17 +188,27 @@ def test_reusable_publish_smokes_before_auth_and_pushes_verified_image() -> None
     assert wc["secrets"]["GCP_SA_EMAIL"]["required"] is True
 
     step_names = [s["name"] for s in job["steps"]]
-    build_idx = step_names.index("Build candidate image locally before publish")
+    build_idx = step_names.index("Build one exact overlay for runtime qualification and OCI export")
     smoke_idx = step_names.index("Verify candidate image runtime and CPU HTTP startup before push")
-    auth_idx = step_names.index("Google Auth")
-    push_idx = step_names.index("Push smoke-verified immutable image or resume verified commit digest")
-    assert build_idx < smoke_idx < auth_idx < push_idx
+    assert build_idx < smoke_idx < step_names.index("Seal the qualified OCI delta without inherited layers")
+    trusted_steps = [step["name"] for step in publisher["steps"]]
+    assert "Verify the OCI data and seal the publication approval" in [step["name"] for step in verifier["steps"]]
+    assert trusted_steps.index("Validate the independent same-run publication approval") < trusted_steps.index("Google Auth")
+    assert trusted_steps.index("Match artifact bytes to the independently approved file hashes") < trusted_steps.index("Google Auth")
+    assert {
+        step["uses"].split("@", 1)[0] for step in publisher["steps"] if "uses" in step
+    } == {"actions/download-artifact", "google-github-actions/auth", "actions/upload-artifact"}
+    assert all("uv " not in step.get("run", "") for step in publisher["steps"])
+    assert "Prepare the reviewed App Mode frontend" not in trusted_steps
+    assert "Qualify the built App Mode image" not in trusted_steps
 
     # Ensure build-push-action is invoked only once (smoke-tested local image is pushed directly).
     buildx_steps = [s for s in job["steps"] if "docker/build-push-action" in s.get("uses", "")]
     assert len(buildx_steps) == 1
     assert buildx_steps[0]["with"]["push"] is False
-    assert buildx_steps[0]["with"]["load"] is True
+    outputs = buildx_steps[0]["with"]["outputs"].splitlines()
+    assert outputs[0] == "type=docker"
+    assert outputs[1].startswith("type=oci,")
 
 
 def test_release_workflow_pins_verified_commit_and_serializes_promotion() -> None:

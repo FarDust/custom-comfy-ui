@@ -1,44 +1,26 @@
 name: Comfy App Mode r4 candidate
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/app-mode-r4-candidate.yml'
-      - '.gitattributes'
-      - 'docs/agent-signing-public.asc'
-      - 'tools/optional-reference-node/**'
-      - 'tools/protected-mask-node/**'
-      - 'tests/test_app_mode_candidate_native.py'
-      - 'tests/test_optional_reference_node.py'
-      - 'scripts/verify_protected_mask_queue.py'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: app-mode-r4-candidate-${{ github.event.pull_request.number || github.ref }}
+  group: app-mode-r4-candidate-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   cpu-and-chromium:
-    if: >-
-      github.repository == 'FarDust/custom-comfy-ui' &&
-      (github.event_name == 'workflow_dispatch' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.repository == 'FarDust/custom-comfy-ui'
     # Scoped public Ubuntu qualification. Twenty-five minutes at $0.012/min gross
     # is $0.30 before the public standard-runner allowance. No retained artifacts.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CANDIDATE_SHA: ${{ github.sha }}
       CARRIER: us-central1-docker.pkg.dev/landing-fardust/public-docker/comfyui@sha256:af61457038cbffd61aabad6242ff9524a0e7ac56cc11acaf368358666d77536f
       CARRIER_COMMIT: d724591e6fe944d005cae1bb7b3fcbfef6d4c701
-      FRONTEND_COMMIT: bbd4f88a9dd8e0f91d7b027d3f44b578b170e560
-      FRONTEND_TREE: 87f441fac51ef8520e7231b0701d43713f6a083e
-      FRONTEND_PATCH_SHA: fa44b111498e9136f3ae46f035d9f3ab34cfdf3d71ae1e511598218074591d14
-      FRONTEND_LOCK_BLOB: 271e6a8d73fc6cbb4ff1dda99b3e12d073aa358a
 
     steps:
       - name: Check out candidate source
@@ -83,12 +65,12 @@ jobs:
             "$actual" "$GITHUB_WORKFLOW_SHA" "$GITHUB_EVENT_NAME" "$pr" |
             tee -a "$GITHUB_OUTPUT"
 
-      - name: Verify signed carrier and exact frontend inputs
+      - name: Verify the historical signed carrier
         shell: bash
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/comfy-app-mode.XXXXXXXX")"
-          printf 'APP_QA_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          printf 'CARRIER_QA_WORK=%s\n' "$work" >> "$GITHUB_ENV"
           export GNUPGHOME="$work/gnupg"
           mkdir -m 700 "$GNUPGHOME"
           printf '%s  %s\n' \
@@ -103,27 +85,6 @@ jobs:
           git verify-tag --raw "$carrier_ref" 2> "$work/signer.txt"
           awk '/^\[GNUPG:\] VALIDSIG / { ok += ($NF == "1AF0DEB701E00FAAC58A16388BA5BDD9DF9E6EBD") } END { exit ok != 1 }' "$work/signer.txt"
           echo 'Verified the pinned carrier tag signature'
-          upstream_key="$GITHUB_WORKSPACE/tools/optional-reference-node/candidate/github-web-flow-signing-public.asc"
-          printf '%s  %s\n' 40ce89d21fb075092d256f9fbf62a1c19299d3282cb913d3e61d08235d0c491a \
-            "$upstream_key" | sha256sum -c -
-          gpg --batch --import "$upstream_key"
-          git init -q "$work/frontend"
-          git -C "$work/frontend" fetch --no-tags --depth=1 \
-            https://github.com/Comfy-Org/ComfyUI_frontend.git "$FRONTEND_COMMIT"
-          test "$(git -C "$work/frontend" rev-parse FETCH_HEAD)" = "$FRONTEND_COMMIT"
-          test "$(git -C "$work/frontend" rev-parse 'FETCH_HEAD^{tree}')" = 335c34e6fda096a535707cb1c695acc40c202fa2
-          if ! git -C "$work/frontend" verify-commit --raw FETCH_HEAD 2> "$work/frontend-signer.txt" ||
-             ! awk '/^\[GNUPG:\] VALIDSIG / { ok += ($NF == "968479A1AFF927E37D1A566BB5690EEEBB952194") } END { exit ok != 1 }' "$work/frontend-signer.txt"; then
-            echo 'Pinned ComfyUI frontend commit did not verify with the expected GitHub web-flow key' >&2
-            exit 1
-          fi
-          echo 'Verified the pinned upstream frontend commit signature'
-          git -C "$work/frontend" checkout -q --detach FETCH_HEAD
-          patch="$GITHUB_WORKSPACE/tools/optional-reference-node/candidate/frontend-v1.61.13.patch"
-          printf '%s  %s\n' "$FRONTEND_PATCH_SHA" "$patch" | sha256sum -c -
-          git -C "$work/frontend" apply --index --whitespace=error "$patch"
-          test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
-          test "$(git -C "$work/frontend" hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB"
 
       - name: Verify published carrier release metadata
         shell: bash
@@ -132,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           : "${CARRIER_RELEASE_READ_TOKEN:?GitHub contents-read token is required}"
-          response="$APP_QA_WORK/carrier-release.json"
+          response="$CARRIER_QA_WORK/carrier-release.json"
           if ! status="$(
             printf 'Authorization: Bearer %s\n' "$CARRIER_RELEASE_READ_TOKEN" |
               env -u CARRIER_RELEASE_READ_TOKEN curl --disable --silent --show-error --proto '=https' \
@@ -157,112 +118,25 @@ jobs:
           fi
           echo 'Verified published carrier release metadata (v1.7.0, HTTP 200)'
 
-      - name: Prepare the approved public runner and toolchain
+      - name: Reclaim docker storage for the historical carrier
         shell: bash
-        run: |
-          set -euo pipefail
-          # Reuse the scope of the existing disposable GitHub image build job.
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
-          root="$(docker info --format '{{.DockerRootDir}}')"
-          [[ "$root" == /* && -d "$root" ]]
-          free="$(df -B1 --output=avail "$root" | tail -1)"
-          (( free >= 45 * 1024 * 1024 * 1024 )) || { echo 'Insufficient Docker storage for the pinned carrier' >&2; exit 1; }
-          work="$APP_QA_WORK"
-          mkdir -p "$work/toolchain/node" "$work/home" "$work/chromium"
-          curl --fail --silent --show-error --proto '=https' --max-time 180 \
-            --output "$work/toolchain/node.tar.xz" https://nodejs.org/dist/v26.8.2/node-v26.8.2-linux-x64.tar.xz
-          printf '%s  %s\n' 40e1d3225c1c9ae9a2671c98ecb9857e4d5555026394f348645676798840d5c5 \
-            "$work/toolchain/node.tar.xz" | sha256sum -c -
-          tar -xJf "$work/toolchain/node.tar.xz" --strip-components=1 -C "$work/toolchain/node"
-          curl --fail --silent --show-error --proto '=https' --max-time 180 \
-            --output "$work/toolchain/pnpm.tgz" https://registry.npmjs.org/pnpm/-/pnpm-12.23.0.tgz
-          test "sha512-$(openssl dgst -sha512 -binary "$work/toolchain/pnpm.tgz" | openssl base64 -A)" = \
-            'sha512-AtqU/68TP0YHQyKv5VL5DUC19xriWa77zNrMUIWx1hfpjWXgEx9XSLm2dEWXjuUFXX1ZpHPx7vDVBIVP781ZdQ=='
-          # pnpm 12's JS entry delegates to a platform executable. Install the
-          # corresponding pinned payload so the wrapper never has to fetch it.
-          [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 && "$(getconf GNU_LIBC_VERSION)" == "glibc "* ]]
-          pnpm_package="$work/toolchain/pnpm/package"
-          pnpm_native="$pnpm_package/node_modules/@pnpm/exe.linux-x64"
-          mkdir -p "$pnpm_package"
-          tar -xzf "$work/toolchain/pnpm.tgz" --strip-components=1 -C "$pnpm_package"
-          jq -e '.name == "pnpm" and .version == "12.23.0" and .bin.pnpm == "pnpm" and
-            .optionalDependencies["@pnpm/exe.linux-x64"] == "12.23.0"' "$pnpm_package/package.json" >/dev/null
-          [[ -f "$pnpm_package/bin/pnpm.mjs" && ! -L "$pnpm_package/bin/pnpm.mjs" ]]
-          curl --fail --silent --show-error --proto '=https' --max-time 180 \
-            --output "$work/toolchain/pnpm-linux-x64.tgz" \
-            https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.23.0.tgz
-          test "sha512-$(openssl dgst -sha512 -binary "$work/toolchain/pnpm-linux-x64.tgz" | openssl base64 -A)" = \
-            'sha512-vu/N1nUJxLA0IIumbxL/rR6leGA+++SQY0XL+5KPJ1O2kyvzJoLQYL1ibLGO7TRqsZ90wclboEdhIIWvr3Qsig=='
-          mkdir -p "$pnpm_native"
-          tar -xzf "$work/toolchain/pnpm-linux-x64.tgz" --strip-components=1 -C "$pnpm_native"
-          jq -e '.name == "@pnpm/exe.linux-x64" and .version == "12.23.0" and
-            .os == ["linux"] and .cpu == ["x64"] and .libc == ["glibc"]' "$pnpm_native/package.json" >/dev/null
-          cat > "$work/toolchain/node/bin/pnpm" <<'PNPM'
-          #!/bin/sh
-          set -eu
-          bin_dir=${0%/*}
-          package="$bin_dir/../../pnpm/package"
-          native="$package/node_modules/@pnpm/exe.linux-x64/pnpm"
-          if ! [ -f "$native" ] || [ -L "$native" ] || ! [ -x "$native" ]; then
-            echo 'Pinned pnpm Linux x64 executable is missing or invalid' >&2
-            exit 1
-          fi
-          exec "$bin_dir/node" "$package/bin/pnpm.mjs" "$@"
-          PNPM
-          chmod 755 "$work/toolchain/node/bin/pnpm"
-          export PATH="$work/toolchain/node/bin:$PATH"
-          export HOME="$work/home"
-          test "$(command -v node)" = "$work/toolchain/node/bin/node"
-          test "$(command -v pnpm)" = "$work/toolchain/node/bin/pnpm"
-          test "$(node --version)" = v26.8.2
-          test "$(pnpm --version)" = 12.23.0
-          cd "$work/frontend"
-          pnpm fetch --frozen-lockfile --store-dir "$work/store"
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
 
-      - name: Build and test the locked frontend without network
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$APP_QA_WORK"
-          cd "$work/frontend"
-          offline=(
-            sudo unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups
-            env -i HOME="$work/home" PATH="$work/toolchain/node/bin:/usr/bin:/bin" CI=true
-            DISTRIBUTION=localhost USE_PROD_CONFIG=true ENABLE_MINIFY=true
-            FRONTEND_COMMIT_HASH="$FRONTEND_COMMIT"
-          )
-          "${offline[@]}" pnpm install --offline --frozen-lockfile --store-dir "$work/store"
-          "${offline[@]}" pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
-            src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts
-          "${offline[@]}" pnpm build
-          test "$(git write-tree)" = "$FRONTEND_TREE"
-          git diff --exit-code
+      - name: Prepare the reviewed App Mode frontend
+        id: app-mode
+        uses: ./.github/actions/app-mode-prepare
 
       - name: Assemble the local-only image from the signed carrier
         id: candidate-image
         shell: bash
+        env:
+          packet: ${{ steps.app-mode.outputs.packet }}
+          manifest: ${{ steps.app-mode.outputs.frontend_manifest }}
         run: |
           set -euo pipefail
           work="$APP_QA_WORK"
           export DOCKER_CONFIG="$work/docker"
           mkdir -m 700 "$DOCKER_CONFIG"
-          packet="$work/assembly"
-          mkdir -p "$packet/frontend" "$packet/nodes"
-          cp -a "$work/frontend/dist" "$packet/frontend/site"
-          cp tools/optional-reference-node/candidate/COPYING "$packet/frontend/COPYING"
-          cp tools/optional-reference-node/comfy_extension/__init__.py "$packet/nodes/optional_reference.py"
-          cp tools/protected-mask-node/comfy_extension/__init__.py "$packet/nodes/protected_mask.py"
-          jq -n --arg commit "$FRONTEND_COMMIT" --arg tree "$FRONTEND_TREE" \
-            --arg patch "$FRONTEND_PATCH_SHA" --arg lock "$FRONTEND_LOCK_BLOB" \
-            '{upstream:"Comfy-Org/ComfyUI_frontend",commit:$commit,tree:$tree,patch_sha256:$patch,
-              lock_blob:$lock,node:"26.8.2",pnpm:"12.23.0",command:"pnpm build",
-              distribution:"localhost",production_config:true,minification:true}' > "$packet/frontend/provenance.json"
-          (
-            cd "$packet/frontend"
-            find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z |
-              xargs -0 sha256sum > SHA256SUMS
-          )
-          manifest="$(sha256sum "$packet/frontend/SHA256SUMS" | cut -d ' ' -f1)"
           docker pull --platform linux/amd64 "$CARRIER"
           docker image inspect "$CARRIER" |
             jq -e --arg carrier "$CARRIER" --arg rev "$CARRIER_COMMIT" \
@@ -278,199 +152,12 @@ jobs:
           docker image inspect --format '{{.Id}}' local-only/comfy-app-mode:r4 > "$work/image-id"
           printf 'frontend_manifest=%s\n' "$manifest" >> "$GITHUB_OUTPUT"
 
-      - name: Verify genuine Core CPU schemas and native queue
-        id: native-cpu
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$APP_QA_WORK"
-          export DOCKER_CONFIG="$work/docker"
-          image="$(cat "$work/image-id")"
-          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
-          # Manager enumerates the carrier's configured custom-node search directory.
-          data="$work/fixture-data"
-          mkdir -m 700 "$data"
-          mkdir -p "$data/config/comfy/custom_nodes"
-          fixture="$(docker create --pull=never --network=none --read-only --cgroupns private \
-            --label "io.fardust.comfyui.qa=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --cpus 2 --memory 4g --memory-swap 4g --pids-limit 256 \
-            --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void \
-            --env PYTHONDONTWRITEBYTECODE=1 --env COMFYUI_APP_MODE_CANDIDATE_CPU=1 \
-            --env COMFYUI_PROTECTED_MASK_TEST_DEVICE=cpu \
-            --env COMFYUI_PROTECTED_MASK_CORE=0.48.0 --env COMFYUI_PROTECTED_MASK_MANAGER=V4.6 \
-            --tmpfs /tmp:rw,nosuid,nodev,size=256m \
-            --tmpfs /stable-diffusion/user:rw,nosuid,nodev,size=64m \
-            --mount "type=bind,source=$data,target=/data,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/tests/test_app_mode_candidate_native.py,target=/app-mode-native.py,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/scripts/verify_protected_mask_queue.py,target=/protected-mask-native.py,readonly" \
-            "$image" --cpu --disable-metadata --input-directory /tmp/comfy-input \
-            --output-directory /tmp/comfy-output --temp-directory /tmp/comfy-temp --disable-all-custom-nodes \
-            --whitelist-custom-nodes fardust_optional_reference_image fardust_protected_mask)"
-          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
-          printf '%s\n' "$fixture" > "$work/container-id"
-          test "$(docker inspect --format '{{.Image}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CgroupnsMode}} {{json .HostConfig.PidMode}}' "$fixture")" = "$image none true private \"\""
-          data_mount="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Type}} {{.Source}} {{.RW}}{{end}}{{end}}' "$fixture")"
-          if [[ "$data_mount" != "bind $data false" ]]; then
-            echo 'CPU fixture requires the exact read-only synthetic /data bind' >&2
-            exit 1
-          fi
-          date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$work/container-start-time"
-          echo 'Checking CPU service readiness on the isolated loopback'
-          docker start "$fixture"
-          started="$(docker inspect --format '{{.State.StartedAt}}' "$fixture")"
-          [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(\.[0-9]+)?Z$ ]]
-          printf '%s\n' "$started" > "$work/container-generation"
-          ready_deadline=$((SECONDS + 90))
-          mask_deadline=$((SECONDS + 180))
-          sample_cpu_service() {
-            printf 'cpu-service sample_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-            awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {print "cpu-host", $0}' /proc/meminfo
-            if [[ -r /proc/pressure/memory ]]; then
-              awk '{print "cpu-host memory.pressure", $0}' /proc/pressure/memory
-            fi
-            # PID 1 and the cgroup are resolved inside the exact fixture by Docker.
-            timeout "$1" docker exec "$fixture" /bin/sh -c '
-              awk "/^VmRSS:|^VmHWM:/ {print \"cpu-service\", \$0}" /proc/1/status
-              for metric in memory.current memory.peak memory.max memory.events; do
-                file="/sys/fs/cgroup/$metric"
-                if [ -r "$file" ]; then
-                  awk -v name="$metric" "{print \"cpu-cgroup\", name, \$0}" "$file"
-                fi
-              done
-              if [ "$1" = readiness ]; then
-                exec curl --noproxy "*" --fail --silent --max-time 2 \
-                  --output /dev/null http://127.0.0.1:7860/system_stats
-              fi
-            ' sh "$2"
-          }
-          ready=0
-          while (( SECONDS < ready_deadline )); do
-            remaining=$((ready_deadline - SECONDS))
-            if sample_cpu_service "$((remaining < 4 ? remaining : 4))" readiness; then
-              ready=1
-              break
-            fi
-            if [[ "$(docker inspect --format '{{.State.Running}}' "$fixture")" != true ]]; then
-              echo 'CPU service exited before loopback readiness' >&2
-              exit 1
-            fi
-            sleep 1
-          done
-          if (( ready != 1 )); then
-            echo 'CPU service failed to reach loopback readiness within 90 seconds' >&2
-            exit 1
-          fi
-          echo 'CPU service ready on isolated loopback'
-          remaining=$((mask_deadline - SECONDS))
-          (( remaining > 0 ))
-          echo 'Running protected-mask native witness'
-          if timeout "$remaining" docker exec "$fixture" python -I /protected-mask-native.py; then
-            echo 'Protected-mask native witness passed'
-          else
-            status=$?
-            sample_cpu_service 4 metrics || echo '::warning::CPU fixture was unavailable for a final scoped sample'
-            printf 'Protected-mask native witness exit %s\n' "$status" >&2
-            exit "$status"
-          fi
-          echo 'Running optional-reference native witness'
-          if timeout 180 docker exec "$fixture" python -I /app-mode-native.py; then
-            echo 'Optional-reference native witness passed'
-          else
-            status=$?
-            sample_cpu_service 4 metrics || echo '::warning::CPU fixture was unavailable for a final scoped sample'
-            printf 'Optional-reference native witness exit %s\n' "$status" >&2
-            exit "$status"
-          fi
-
-      - name: Record CPU failure before owned container cleanup
-        if: ${{ failure() && steps.native-cpu.outcome == 'failure' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$APP_QA_WORK"
-          export DOCKER_CONFIG="$work/docker"
-          if [[ ! -s "$work/container-id" ]]; then
-            echo 'CPU failure occurred before the job recorded a fixture container'
-            exit 0
-          fi
-          fixture="$(cat "$work/container-id")"
-          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
-          test "$(docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}} {{.Image}}' "$fixture")" = \
-            "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT $(cat "$work/image-id")"
-          docker inspect --format 'cpu-container status={{.State.Status}} pid={{.State.Pid}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started_at={{.State.StartedAt}} finished_at={{.State.FinishedAt}} memory={{.HostConfig.Memory}} memory_swap={{.HostConfig.MemorySwap}} nano_cpus={{.HostConfig.NanoCpus}} pids_limit={{.HostConfig.PidsLimit}}' "$fixture"
-          if [[ -s "$work/container-start-time" ]]; then
-            timeout 10 docker events --since "$(cat "$work/container-start-time")" --until "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" \
-              --filter "container=$fixture" --filter event=oom --filter event=die --filter event=kill --filter event=exec_die \
-              --format 'cpu-event time={{.TimeNano}} action={{.Action}} exit={{index .Actor.Attributes "exitCode"}} signal={{index .Actor.Attributes "signal"}}' ||
-              echo '::warning::Could not read the bounded CPU fixture Docker event window'
-          fi
-          docker logs --tail 60 "$fixture" ||
-            echo '::warning::Could not read bounded CPU fixture startup logs'
-
-      - name: Exercise packaged App Mode with Chromium and a synthetic image
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$APP_QA_WORK"
-          export DOCKER_CONFIG="$work/docker"
-          export PATH="$work/toolchain/node/bin:$PATH"
-          export PLAYWRIGHT_BROWSERS_PATH="$work/chromium"
-          cp tools/optional-reference-node/candidate/hosted_browser.mts "$work/frontend/hosted_browser.mts"
-          cd "$work/frontend"
-          pnpm exec playwright install --with-deps chromium
-          fixture="$(cat "$work/container-id")"
-          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
-          owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          image="$(cat "$work/image-id")"
-          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
-          format='{{.Id}} {{index .Config.Labels "io.fardust.comfyui.qa"}} {{.Image}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{.State.StartedAt}} {{.NetworkSettings.SandboxID}} {{.NetworkSettings.SandboxKey}}'
-          record="$(docker inspect --format "$format" "$fixture")"
-          read -r id label image_id network running started sandbox key <<< "$record"
-          test "$id $label $image_id $network $running $started" = "$fixture $owner $image none true $(cat "$work/container-generation")"
-          [[ "$sandbox" =~ ^[0-9a-f]{64}$ ]]
-          subkey="docker/netns/${sandbox:0:12}"
-          [[ "$key" == "/run/$subkey" || "$key" == "/var/run/$subkey" ]]
-
-          # Pin the Docker-owned namespace before comparing it with the running fixture.
-          timeout 180 sudo -n /usr/bin/bash -s -- "$key" "$fixture" "$DOCKER_CONFIG" "$format" "$record" \
-            "$(id -u)" "$(id -g)" "$work" "$PLAYWRIGHT_BROWSERS_PATH" <<'CHROMIUM'
-          set -euo pipefail
-          key=$1
-          fixture=$2
-          docker_config=$3
-          format=$4
-          record=$5
-          uid=$6
-          gid=$7
-          work=$8
-          browsers=$9
-          exec 3< "$key"
-          test "$(/usr/bin/docker --config "$docker_config" inspect --format "$format" "$fixture")" = "$record"
-          expected="$(/usr/bin/docker --config "$docker_config" exec "$fixture" /usr/bin/stat -Lc '%d:%i' /proc/self/ns/net)"
-          [[ "$expected" =~ ^[0-9]+:[0-9]+$ ]]
-          test "$(/usr/bin/stat -f -L -c '%t' /proc/self/fd/3)" = 6e736673
-          test "$(/usr/bin/stat -L -c '%d:%i' /proc/self/fd/3)" = "$expected"
-          test "$(/usr/bin/docker --config "$docker_config" inspect --format "$format" "$fixture")" = "$record"
-          exec /usr/bin/nsenter --net=/proc/self/fd/3 -- /bin/sh -c 'exec 3<&-; exec "$@"' sh \
-            /usr/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups \
-            /usr/bin/env -i HOME="$work/home" PATH="$work/toolchain/node/bin:/usr/bin:/bin" \
-            PLAYWRIGHT_BROWSERS_PATH="$browsers" CI=true \
-            "$work/toolchain/node/bin/node" hosted_browser.mts
-          CHROMIUM
-
-      - name: Remove the qualification container
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -n "${APP_QA_WORK:-}" && -s "$APP_QA_WORK/container-id" ]]; then
-            export DOCKER_CONFIG="$APP_QA_WORK/docker"
-            fixture="$(cat "$APP_QA_WORK/container-id")"
-            [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
-            test "$(docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}}' "$fixture")" = \
-              "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            docker rm --force "$fixture"
-          fi
+      - name: Qualify the historical carrier image
+        uses: ./.github/actions/app-mode-qualify
+        with:
+          image: local-only/comfy-app-mode:r4
+          frontend_manifest: ${{ steps.app-mode.outputs.frontend_manifest }}
+          activation: legacy
 
       - name: Summarize completed qualification
         shell: bash

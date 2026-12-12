@@ -1,5 +1,5 @@
 name: Reusable Docker Publish
-# Build once, smoke-verify, check immutability with verified commit resume, and push the exact verified image.
+# Qualify without OIDC, then publish an exact bounded OCI delta with the existing registry identity.
 # As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 
 on:
@@ -36,20 +36,26 @@ permissions:
   contents: read
 
 jobs:
-  build-and-push:
+  qualify:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
-      id-token: write
-    concurrency:
-      group: reusable-build-${{ github.ref }}-${{ inputs.dockerfile }}
-      cancel-in-progress: false
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      receipt_digest: ${{ steps.delta.outputs.receipt_digest }}
+      commit: ${{ steps.checkout-id.outputs.commit_sha }}
+      image_config: ${{ steps.app-mode-witness.outputs.image_id }}
+      frontend_manifest: ${{ steps.app-mode.outputs.frontend_manifest }}
+      variant: ${{ steps.carrier.outputs.variant }}
+      byte_limit: ${{ steps.budget.outputs.limit }}
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
+        persist-credentials: false
         ref: ${{ inputs.checkout_ref || github.sha }}
 
     - name: Verify checked out commit identity
@@ -66,17 +72,16 @@ jobs:
         fi
         echo "commit_sha=${head_sha}" >> "$GITHUB_OUTPUT"
 
-    - name: Verify publish credentials
+    - name: Declare the bounded OCI artifact envelope
+      id: budget
       shell: bash
-      env:
-        HAS_WIF: ${{ secrets.WIF_PROVIDER != '' }}
-        HAS_SA: ${{ secrets.GCP_SA_EMAIL != '' }}
-      run: |
-        set -euo pipefail
-        if [ "$HAS_WIF" != "true" ] || [ "$HAS_SA" != "true" ]; then
-          echo "::error::Publish requires WIF_PROVIDER and GCP_SA_EMAIL secrets."
-          exit 1
-        fi
+      run: printf 'limit=%s\n' $((64 * 1024 * 1024)) >> "$GITHUB_OUTPUT"
+
+    - name: Verify the signed stock carrier
+      id: carrier
+      uses: ./.github/actions/app-mode-carrier
+      with:
+        dockerfile: ${{ inputs.dockerfile }}
 
     - name: Reclaim runner disk space for candidate smoke test
       shell: bash
@@ -89,68 +94,44 @@ jobs:
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-    - name: Determine image name
-      id: image-name
-      shell: bash
-      env:
-        DOCKERFILE_PATH: ${{ inputs.dockerfile }}
-      run: |
-        set -euo pipefail
-        dir_name=$(dirname "$DOCKERFILE_PATH" | sed 's|^images/||')
-        if [ "$dir_name" = "images" ]; then
-          dir_name="comfyui"
-        fi
-        echo "name=$dir_name" >> "$GITHUB_OUTPUT"
-
-    - name: Generate immutable version tags
+    - name: Derive immutable version and release tags
       id: tags
-      shell: bash
-      env:
-        REGISTRY: ${{ inputs.registry }}
-        REPOSITORY: ${{ inputs.repository }}
-        IMAGE_NAME: ${{ steps.image-name.outputs.name }}
-        RAW_VERSION: ${{ inputs.version }}
-        RAW_TAG: ${{ inputs.tag }}
-      run: |
-        set -euo pipefail
-        base_name="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}"
+      uses: ./.github/actions/app-mode-tags
+      with:
+        registry: ${{ inputs.registry }}
+        repository: ${{ inputs.repository }}
+        image: ${{ steps.carrier.outputs.variant }}
+        version: ${{ inputs.version }}
+        tag: ${{ inputs.tag }}
+        carrier: ${{ steps.carrier.outputs.reference }}
 
-        sanitize_tag () {
-          local t="$1"
-          t="$(echo "$t" | tr '[:upper:]' '[:lower:]')"
-          t="$(echo "$t" | sed -E 's#[^a-z0-9_.-]+#-#g; s/^-+//; s/-+$//; s/-+/-/g')"
-          echo "${t:0:128}"
-        }
+    - name: Prepare the reviewed App Mode frontend
+      id: app-mode
+      uses: ./.github/actions/app-mode-prepare
+      with:
+        carrier: ${{ steps.carrier.outputs.reference }}
 
-        version="$(sanitize_tag "$RAW_VERSION")"
-        tag="$(sanitize_tag "$RAW_TAG")"
-
-        tags=("$base_name:$version")
-        if [ "$tag" != "$version" ]; then
-          tags+=("$base_name:$tag")
-        fi
-
-        tags_str=$(IFS=','; echo "${tags[*]}")
-        {
-          echo "tags=$tags_str"
-          echo "base_name=$base_name"
-          echo "version_tag=$version"
-          echo "release_tag=$tag"
-          echo "local_tag=local-validate-${IMAGE_NAME}:candidate"
-        } >> "$GITHUB_OUTPUT"
-
-    - name: Build candidate image locally before publish
+    - name: Build one exact overlay for runtime qualification and OCI export
       uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
       with:
         context: .
         file: ${{ inputs.dockerfile }}
+        target: app-mode-enabled
+        build-contexts: |
+          app-mode-packet=${{ steps.app-mode.outputs.packet }}
+          stock=docker-image://${{ steps.carrier.outputs.reference }}
+        build-args: FRONTEND_MANIFEST_SHA256=${{ steps.app-mode.outputs.frontend_manifest }}
         push: false
-        load: true
+        provenance: false
+        sbom: false
+        outputs: |
+          type=docker
+          type=oci,dest=${{ runner.temp }}/app-mode-image-layout,tar=false,oci-mediatypes=true,force-compression=false
         tags: ${{ steps.tags.outputs.local_tag }}
         labels: |
           org.opencontainers.image.revision=${{ steps.checkout-id.outputs.commit_sha }}
-        cache-from: type=gha,scope=${{ steps.image-name.outputs.name }}
-        cache-to: type=gha,scope=${{ steps.image-name.outputs.name }},mode=max
+          org.opencontainers.image.version=${{ steps.tags.outputs.version_tag }}
+        cache-from: type=gha,scope=${{ steps.carrier.outputs.variant }}
         platforms: linux/amd64
 
     - name: Set up uv for candidate smoke verification
@@ -159,13 +140,316 @@ jobs:
         version: "0.12.5"
         python-version: "3.12"
 
+    - name: Qualify the built App Mode image
+      id: app-mode-witness
+      uses: ./.github/actions/app-mode-qualify
+      with:
+        image: ${{ steps.tags.outputs.local_tag }}
+        frontend_manifest: ${{ steps.app-mode.outputs.frontend_manifest }}
+        activation: packaged
+
     - name: Verify candidate image runtime and CPU HTTP startup before push
       shell: bash
       env:
+        QUALIFIED_IMAGE_ID: ${{ steps.app-mode-witness.outputs.image_id }}
         LOCAL_TAG: ${{ steps.tags.outputs.local_tag }}
       run: |
         set -euo pipefail
-        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG"
+        [[ "$QUALIFIED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+        test "$(docker image inspect --format '{{.Id}}' "$LOCAL_TAG")" = "$QUALIFIED_IMAGE_ID"
+        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG" --verify-app-mode-dark
+
+
+    - name: Seal the qualified OCI delta without inherited layers
+      id: delta
+      shell: bash
+      env:
+        CARRIER_MANIFEST: ${{ steps.carrier.outputs.manifest }}
+        CARRIER_CONFIG: ${{ steps.carrier.outputs.config }}
+        VARIANT: ${{ steps.carrier.outputs.variant }}
+        COMMIT: ${{ steps.checkout-id.outputs.commit_sha }}
+        VERSION: ${{ steps.tags.outputs.version_tag }}
+        TAG: ${{ steps.tags.outputs.release_tag }}
+        IMAGE_CONFIG: ${{ steps.app-mode-witness.outputs.image_id }}
+        FRONTEND: ${{ steps.app-mode.outputs.frontend_manifest }}
+        LIMIT: ${{ steps.budget.outputs.limit }}
+      run: |
+        set -euo pipefail
+        jq -n --arg variant "$VARIANT" --arg commit "$COMMIT" --arg version "$VERSION" \
+          --arg tag "$TAG" --arg image "$IMAGE_CONFIG" --arg frontend "$FRONTEND" \
+          --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson limit "$LIMIT" \
+          '{variant:$variant,commit:$commit,version:$version,tag:$tag,run_id:$run,
+            attempt:$attempt,image_config:$image,frontend_manifest:$frontend,byte_limit:$limit}' \
+          > "$RUNNER_TEMP/app-mode-scope.json"
+        receipt="$(uv run --script scripts/app_mode_oci_delta.py seal \
+          "$RUNNER_TEMP/app-mode-image-layout" "$RUNNER_TEMP/app-mode-oci-delta" \
+          "$CARRIER_MANIFEST" "$CARRIER_CONFIG" "$RUNNER_TEMP/app-mode-scope.json")"
+        [[ "$receipt" =~ ^sha256:[0-9a-f]{64}$ ]]
+        printf 'receipt_digest=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
+
+    - name: Upload only the bounded App Mode OCI delta
+      id: upload
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: app-mode-oci-${{ steps.carrier.outputs.variant }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/app-mode-oci-delta/
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+
+  verify-packet:
+    if: github.repository == 'FarDust/custom-comfy-ui' && github.event_name == 'push'
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      approval: ${{ steps.approval.outputs.approval }}
+      approval_digest: ${{ steps.approval.outputs.approval_digest }}
+      artifact_id: ${{ needs.qualify.outputs.artifact_id }}
+
+    steps:
+    - name: Check out the trusted nonprivileged verifier
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+        ref: ${{ inputs.checkout_ref || github.sha }}
+
+    - name: Independently verify source and exact artifact identity
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EXPECTED_REF: ${{ inputs.checkout_ref || github.sha }}
+        QUALIFIED_REF: ${{ needs.qualify.outputs.commit }}
+        ARTIFACT_ID: ${{ needs.qualify.outputs.artifact_id }}
+        ARTIFACT_DIGEST: ${{ needs.qualify.outputs.artifact_digest }}
+        VARIANT: ${{ needs.qualify.outputs.variant }}
+        LIMIT: ${{ needs.qualify.outputs.byte_limit }}
+      run: |
+        set -euo pipefail
+        [[ "$EXPECTED_REF" =~ ^[0-9a-f]{40}$ ]]
+        test "$(git rev-parse HEAD)" = "$EXPECTED_REF"
+        test "$EXPECTED_REF" = "$GITHUB_SHA"
+        test "$QUALIFIED_REF" = "$EXPECTED_REF"
+        [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+        [[ "$LIMIT" =~ ^[1-9][0-9]{0,8}$ ]]
+        (( LIMIT == 64 * 1024 * 1024 ))
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" |
+          jq -e --argjson id "$ARTIFACT_ID" --arg digest "sha256:$ARTIFACT_DIGEST" \
+            --arg expected_name "app-mode-oci-$VARIANT-$GITHUB_RUN_ATTEMPT" \
+            --argjson run "$GITHUB_RUN_ID" --arg source "$EXPECTED_REF" --argjson limit "$LIMIT" \
+            --argjson repository "$GITHUB_REPOSITORY_ID" \
+            '.id == $id and .name == $expected_name and .digest == $digest and
+             .expired == false and .size_in_bytes > 0 and .size_in_bytes <= ($limit + 65536) and
+             .workflow_run.id == $run and .workflow_run.head_sha == $source and
+             .workflow_run.repository_id == $repository and .workflow_run.head_repository_id == $repository' >/dev/null
+
+    - name: Verify the signed stock carrier independently
+      id: carrier
+      uses: ./.github/actions/app-mode-carrier
+      with:
+        dockerfile: ${{ inputs.dockerfile }}
+
+    - name: Derive immutable version and release tags
+      id: tags
+      uses: ./.github/actions/app-mode-tags
+      with:
+        registry: ${{ inputs.registry }}
+        repository: ${{ inputs.repository }}
+        image: ${{ steps.carrier.outputs.variant }}
+        version: ${{ inputs.version }}
+        tag: ${{ inputs.tag }}
+        carrier: ${{ steps.carrier.outputs.reference }}
+
+    - name: Fetch the exact bounded artifact by ID
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        artifact-ids: ${{ needs.qualify.outputs.artifact_id }}
+        path: ${{ runner.temp }}/app-mode-oci-delta
+
+    - name: Set up the trusted verifier
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        version: "0.12.5"
+        python-version: "3.12"
+
+    - name: Verify the OCI data and seal the publication approval
+      id: approval
+      shell: bash
+      env:
+        CARRIER_MANIFEST: ${{ steps.carrier.outputs.manifest }}
+        CARRIER_CONFIG: ${{ steps.carrier.outputs.config }}
+        VARIANT: ${{ steps.carrier.outputs.variant }}
+        COMMIT: ${{ needs.qualify.outputs.commit }}
+        VERSION: ${{ steps.tags.outputs.version_tag }}
+        TAG: ${{ steps.tags.outputs.release_tag }}
+        IMAGE_CONFIG: ${{ needs.qualify.outputs.image_config }}
+        FRONTEND: ${{ needs.qualify.outputs.frontend_manifest }}
+        LIMIT: ${{ needs.qualify.outputs.byte_limit }}
+        RECEIPT_DIGEST: ${{ needs.qualify.outputs.receipt_digest }}
+        ARTIFACT_ID: ${{ needs.qualify.outputs.artifact_id }}
+        ARTIFACT_DIGEST: ${{ needs.qualify.outputs.artifact_digest }}
+        BASE: ${{ steps.tags.outputs.base_name }}
+      run: |
+        set -euo pipefail
+        jq -n --arg variant "$VARIANT" --arg commit "$COMMIT" --arg version "$VERSION" \
+          --arg tag "$TAG" --arg image "$IMAGE_CONFIG" --arg frontend "$FRONTEND" \
+          --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson limit "$LIMIT" \
+          '{variant:$variant,commit:$commit,version:$version,tag:$tag,run_id:$run,
+            attempt:$attempt,image_config:$image,frontend_manifest:$frontend,byte_limit:$limit}' \
+          > "$RUNNER_TEMP/app-mode-scope.json"
+        uv run --script scripts/app_mode_oci_delta.py verify \
+          "$RUNNER_TEMP/app-mode-oci-delta" "$CARRIER_MANIFEST" "$CARRIER_CONFIG" \
+          "$RUNNER_TEMP/app-mode-scope.json" "$RECEIPT_DIGEST" > "$RUNNER_TEMP/verified-oci-approval.json"
+
+        approval="$(jq -c \
+          --arg base "$BASE" --argjson artifact "$ARTIFACT_ID" --arg archive "sha256:$ARTIFACT_DIGEST" \
+          --arg receipt "$RECEIPT_DIGEST" \
+          '{base:$base,artifact_id:$artifact,artifact_digest:$archive,receipt_digest:$receipt,
+            scope,manifest_digest,carrier_manifest,cpu,chromium,rollback_dark,
+            blobs:[.blobs[]|{digest,size,mediaType}]}' "$RUNNER_TEMP/verified-oci-approval.json")"
+        digest="$(printf '%s\n' "$approval" | sha256sum | cut -d ' ' -f1)"
+        printf 'approval=%s\napproval_digest=sha256:%s\n' "$approval" "$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    if: needs.verify-packet.result == 'success' && github.repository == 'FarDust/custom-comfy-ui' && github.event_name == 'push'
+    needs: verify-packet
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      id-token: write
+    concurrency:
+      group: reusable-build-${{ github.ref }}-${{ inputs.dockerfile }}
+      cancel-in-progress: false
+
+    steps:
+    - name: Validate the independent same-run publication approval
+      id: approval
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        APPROVAL: ${{ needs.verify-packet.outputs.approval }}
+        APPROVAL_DIGEST: ${{ needs.verify-packet.outputs.approval_digest }}
+        ARTIFACT_ID: ${{ needs.verify-packet.outputs.artifact_id }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        RAW_VERSION: ${{ inputs.version }}
+        RAW_TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        [[ "$APPROVAL_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+        (( 0 < ${#APPROVAL} && ${#APPROVAL} <= 16384 ))
+        [[ "$APPROVAL" != *$'\n'* && "$APPROVAL" != *$'\r'* ]]
+        approval="$RUNNER_TEMP/app-mode-publication.json"
+        printf '%s\n' "$APPROVAL" > "$approval"
+        printf '%s  %s\n' "${APPROVAL_DIGEST#sha256:}" "$approval" | sha256sum --check --strict -
+        case "$DOCKERFILE" in
+          images/Dockerfile)
+            variant=comfyui
+            carrier=sha256:6f9fa404ff73b03f77c24bc3d6d5a50a44f466e00cfbb9c7f6943d7fd9606843
+            ;;
+          images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile)
+            variant=comfyui-cuda12.8-cudnn9-runtime
+            carrier=sha256:e6ffb5f5084599c04906562a5f88063ff18d06ba3c69bed03d3d104fb2284c47
+            ;;
+          *) echo 'Unknown publication image variant' >&2; exit 1 ;;
+        esac
+        base="us-central1-docker.pkg.dev/landing-fardust/public-docker/$variant"
+        normalize_tag() {
+          LC_ALL=C tr '[:upper:]' '[:lower:]' |
+            LC_ALL=C sed -E 's#[^a-z0-9_.-]+#-#g; s/^-+//; s/-+$//; s/-+/-/g' | cut -c1-128
+        }
+        version="$(printf '%s\n' "$RAW_VERSION" | normalize_tag)"
+        tag="$(printf '%s\n' "$RAW_TAG" | normalize_tag)"
+        jq -e --arg base "$base" --arg variant "$variant" --arg carrier "$carrier" \
+          --arg commit "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+          --argjson artifact "$ARTIFACT_ID" --arg version "$version" --arg release_tag "$tag" '
+            def hash: type == "string" and test("^sha256:[0-9a-f]{64}$");
+            def tag: type == "string" and test("^[a-z0-9][a-z0-9_.-]{0,127}$");
+            keys == ["artifact_digest","artifact_id","base","blobs","carrier_manifest","chromium",
+              "cpu","manifest_digest","receipt_digest","rollback_dark","scope"] and
+            .base == $base and .artifact_id == $artifact and (.artifact_digest | hash) and
+            (.receipt_digest | hash) and (.manifest_digest | hash) and
+            .carrier_manifest == $carrier and .cpu == true and .chromium == true and .rollback_dark == true and
+            .scope.variant == $variant and .scope.commit == $commit and .scope.run_id == $run and
+            .scope.attempt == $attempt and .scope.byte_limit == 67108864 and
+            .scope.version == $version and .scope.tag == $release_tag and
+            (.scope.version | tag) and (.scope.tag | tag) and (.scope.image_config | hash) and
+            (.scope.frontend_manifest | type == "string" and test("^[0-9a-f]{64}$")) and
+            (.blobs | type == "array" and length >= 2 and length <= 16) and
+            .blobs[0].digest == .scope.image_config and
+            .blobs[0].mediaType == "application/vnd.oci.image.config.v1+json" and
+            (all(.blobs[1:][]; .mediaType == "application/vnd.oci.image.layer.v1.tar+gzip")) and
+            (all(.blobs[]; (.digest | hash) and
+              (.size | type == "number" and . > 0 and . == floor))) and
+            ([.blobs[].digest] | length == (unique | length)) and
+            ([.blobs[].size] | add) <= 67108864' "$approval" >/dev/null
+        digest="$(jq -er '.artifact_digest' "$approval")"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" |
+          jq -e --argjson id "$ARTIFACT_ID" --arg digest "$digest" --arg commit "$GITHUB_SHA" \
+            --arg name "app-mode-oci-$variant-$GITHUB_RUN_ATTEMPT" --argjson run "$GITHUB_RUN_ID" \
+            --argjson repository "$GITHUB_REPOSITORY_ID" \
+            '.id == $id and .digest == $digest and .name == $name and .expired == false and
+             .size_in_bytes > 0 and .size_in_bytes <= (67108864 + 65536) and
+             .workflow_run.id == $run and .workflow_run.head_sha == $commit and
+             .workflow_run.repository_id == $repository and .workflow_run.head_repository_id == $repository' >/dev/null
+        [[ -d "$GITHUB_WORKSPACE" ]]
+        {
+          jq -r '.scope as $s |
+            "variant=\($s.variant)\nversion_tag=\($s.version)\nrelease_tag=\($s.tag)\ncommit=\($s.commit)\nimage_config=\($s.image_config)\nfrontend_manifest=\($s.frontend_manifest)"' \
+            "$approval"
+          printf 'base_name=%s\ncarrier=%s\n' "$base" "$carrier"
+          printf 'receipt_digest=%s\n' "$(jq -er '.receipt_digest' "$approval")"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Fetch exactly the independently verified artifact
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        artifact-ids: ${{ needs.verify-packet.outputs.artifact_id }}
+        path: ${{ runner.temp }}/app-mode-oci-delta
+
+    - name: Match artifact bytes to the independently approved file hashes
+      shell: bash
+      run: |
+        set -euo pipefail
+        packet="$RUNNER_TEMP/app-mode-oci-delta"
+        approval="$RUNNER_TEMP/app-mode-publication.json"
+        [[ -d "$packet" && ! -L "$packet" ]]
+        checks="$RUNNER_TEMP/approved-hashes.tsv"
+        jq -ber '
+          (["manifest.json", .manifest_digest, 0] | @tsv),
+          (["receipt.json", .receipt_digest, 0] | @tsv),
+          (.blobs[] | [(.digest | ltrimstr("sha256:")), .digest, .size] | @tsv)' "$approval" > "$checks"
+        entries="$(find "$packet" -mindepth 1 -maxdepth 1 -printf x | wc -c)"
+        [[ "$entries" -eq "$(wc -l < "$checks")" ]]
+        while IFS=$'\t' read -r name digest expected_size; do
+          [[ "$name" == manifest.json || "$name" == receipt.json || "$name" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          path="$packet/$name"
+          [[ -f "$path" && ! -L "$path" ]]
+          size="$(stat -c %s "$path")"
+          if [[ "$expected_size" -eq 0 ]]; then
+            (( size > 0 && size <= 262144 ))
+          else
+            [[ "$size" -eq "$expected_size" ]]
+          fi
+          printf '%s  %s\n' "${digest#sha256:}" "$path" | sha256sum --check --strict -
+        done < "$checks"
+
+    - name: Install the pinned data-only OCI client
+      shell: bash
+      run: |
+        set -euo pipefail
+        work="$(mktemp -d "$RUNNER_TEMP/oras.XXXXXXXX")"
+        curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+          --max-redirs 2 --max-time 90 --max-filesize 5000000 --output "$work/oras.tar.gz" \
+          https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz
+        printf '%s  %s\n' 6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64 \
+          "$work/oras.tar.gz" | sha256sum --check --strict -
+        tar -xzf "$work/oras.tar.gz" -C "$work" oras
+        printf '%s\n' "$work" >> "$GITHUB_PATH"
 
     - name: Google Auth
       id: auth
@@ -182,128 +466,105 @@ jobs:
         set -euo pipefail
         gcloud auth configure-docker "$REGISTRY" --quiet
 
-    - name: Push smoke-verified immutable image or resume verified commit digest
+    - name: Publish the already qualified OCI manifest and delta
       id: build
       shell: bash
       env:
-        BASE_NAME: ${{ steps.tags.outputs.base_name }}
-        VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
-        RELEASE_TAG: ${{ steps.tags.outputs.release_tag }}
-        LOCAL_TAG: ${{ steps.tags.outputs.local_tag }}
-        COMMIT_SHA: ${{ steps.checkout-id.outputs.commit_sha }}
+        BASE_NAME: ${{ steps.approval.outputs.base_name }}
+        VERSION_TAG: ${{ steps.approval.outputs.version_tag }}
+        RELEASE_TAG: ${{ steps.approval.outputs.release_tag }}
+        CARRIER: ${{ steps.approval.outputs.carrier }}
       run: |
         set -euo pipefail
+        [[ "$VERSION_TAG" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ && "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ ]]
+        packet="$RUNNER_TEMP/app-mode-oci-delta"
+        verified="$RUNNER_TEMP/app-mode-publication.json"
+        expected="$(jq -er '.manifest_digest' "$verified")"
 
-        err_file="$(mktemp)"
-        trap 'rm -f "$err_file"' EXIT
-        if existing_json="$(gcloud artifacts docker tags list "${BASE_NAME}" --format="json(tag,version)" 2>"$err_file")"; then
-          :
-        elif grep -qi "NOT_FOUND" "$err_file"; then
-          existing_json="[]"
-        else
-          cat "$err_file" >&2
-          echo "::error::Failed to query existing tags for ${BASE_NAME}; refusing to push."
-          exit 1
+        # Resolve inherited blobs under this exact destination. No base layers are downloaded.
+        carrier_manifest="$RUNNER_TEMP/signed-stock-manifest.json"
+        oras manifest fetch --output "$carrier_manifest" "$BASE_NAME@$CARRIER"
+        printf '%s  %s\n' "${CARRIER#sha256:}" "$carrier_manifest" | sha256sum --check --strict -
+        jq -er '.layers[] | [.digest, (.size | tostring)] | @tsv' "$carrier_manifest" > "$RUNNER_TEMP/carrier-layers.tsv"
+        while IFS=$'\t' read -r digest bytes; do
+          oras blob fetch --descriptor "$BASE_NAME@$digest" |
+            jq -e --arg digest "$digest" --argjson bytes "$bytes" \
+              '.digest == $digest and .size == $bytes' >/dev/null
+        done < "$RUNNER_TEMP/carrier-layers.tsv"
+
+        existing_json="$(gcloud artifacts docker tags list "$BASE_NAME" --format='json(tag,version)')"
+        tags=("$VERSION_TAG")
+        if [[ "$RELEASE_TAG" != "$VERSION_TAG" ]]; then
+          tags+=("$RELEASE_TAG")
         fi
-
-        lookup_existing_digest () {
-          local target="$1"
-          printf '%s' "$existing_json" | jq -r --arg t "$target" '
-            .[] | select((.tag | split("/") | last) == $t) | (.version | split("/") | last)
-          ' | head -n 1
-        }
-
-        verify_existing_commit () {
-          local existing_digest="$1"
-          if [[ ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Existing tag digest '${existing_digest}' is not a valid sha256 digest." >&2
+        missing=()
+        for tag in "${tags[@]}"; do
+          existing="$(jq -er --arg tag "$tag" \
+            '[.[] | select((.tag | split("/") | last) == $tag) | (.version | split("/") | last)] |
+             if length == 0 then "" elif length == 1 then .[0] else error("nonunique existing tag") end' \
+            <<< "$existing_json")"
+          if [[ -z "$existing" ]]; then
+            missing+=("$tag")
+          elif [[ "$existing" != "$expected" ]]; then
+            echo 'An immutable tag identifies different manifest bytes' >&2
             exit 1
-          fi
-          docker pull "${BASE_NAME}@${existing_digest}" >/dev/null
-          local rev
-          rev="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${BASE_NAME}@${existing_digest}")"
-          if [ "$rev" != "$COMMIT_SHA" ]; then
-            echo "::error::Existing immutable tag at ${existing_digest} has revision '${rev}', expected '${COMMIT_SHA}'; refusing to overwrite." >&2
-            exit 1
-          fi
-        }
-
-        target_tags=("${VERSION_TAG}")
-        if [ -n "${RELEASE_TAG}" ] && [ "${RELEASE_TAG}" != "${VERSION_TAG}" ]; then
-          target_tags+=("${RELEASE_TAG}")
-        fi
-
-        resolved_digest=""
-        for t in "${target_tags[@]}"; do
-          existing_digest="$(lookup_existing_digest "$t")"
-          if [ -n "$existing_digest" ]; then
-            verify_existing_commit "$existing_digest"
-            if [ -n "$resolved_digest" ] && [ "$resolved_digest" != "$existing_digest" ]; then
-              echo "::error::Conflicting existing digests for immutable tags on ${BASE_NAME}: ${resolved_digest} vs ${existing_digest}." >&2
-              exit 1
-            fi
-            resolved_digest="$existing_digest"
           fi
         done
 
-        if [ -n "$resolved_digest" ]; then
-          # Resume partial release cleanly: ensure all target immutable tags point to the verified digest.
-          for t in "${target_tags[@]}"; do
-            existing_digest="$(lookup_existing_digest "$t")"
-            if [ -z "$existing_digest" ]; then
-              gcloud artifacts docker tags add "${BASE_NAME}@${resolved_digest}" "${BASE_NAME}:${t}" --quiet
-            fi
+        if ((${#missing[@]})); then
+          jq -er '.blobs[] | [.digest, .mediaType] | @tsv' "$verified" > "$RUNNER_TEMP/delta-blobs.tsv"
+          while IFS=$'\t' read -r digest media_type; do
+            oras blob push --media-type "$media_type" "$BASE_NAME@$digest" "$packet/${digest#sha256:}"
+          done < "$RUNNER_TEMP/delta-blobs.tsv"
+          for tag in "${missing[@]}"; do
+            oras manifest push --media-type application/vnd.oci.image.manifest.v1+json \
+              "$BASE_NAME:$tag" "$packet/manifest.json"
           done
-          final_digest="$resolved_digest"
-        else
-          for t in "${target_tags[@]}"; do
-            docker tag "${LOCAL_TAG}" "${BASE_NAME}:${t}"
-            docker push "${BASE_NAME}:${t}"
-          done
-          final_digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${BASE_NAME}:${VERSION_TAG}" \
-            | awk -v prefix="${BASE_NAME}@" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }')"
         fi
-
-        if [[ ! "$final_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-          echo "::error::Expected a valid sha256 OCI manifest digest after push, got '${final_digest}'."
-          exit 1
-        fi
-        echo "digest=${final_digest}" >> "$GITHUB_OUTPUT"
+        for tag in "${tags[@]}"; do
+          actual="$(oras manifest fetch --descriptor "$BASE_NAME:$tag" | jq -er '.digest')"
+          test "$actual" = "$expected"
+        done
+        printf 'digest=%s\n' "$expected" >> "$GITHUB_OUTPUT"
 
     - name: Output image info
       shell: bash
       env:
-        IMAGE_NAME: ${{ steps.image-name.outputs.name }}
-        VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        IMAGE_NAME: ${{ steps.approval.outputs.variant }}
+        VERSION_TAG: ${{ steps.approval.outputs.version_tag }}
         DIGEST: ${{ steps.build.outputs.digest }}
-        ALL_TAGS: ${{ steps.tags.outputs.tags }}
       run: |
         set -euo pipefail
         echo "Image: ${IMAGE_NAME}"
         echo "Version: ${VERSION_TAG}"
         echo "Digest: ${DIGEST}"
-        echo "Tags: ${ALL_TAGS}"
 
     - name: Save build metadata
       id: meta
       shell: bash
       env:
-        IMAGE_NAME: ${{ steps.image-name.outputs.name }}
+        IMAGE_NAME: ${{ steps.approval.outputs.variant }}
         VERSION: ${{ inputs.version }}
-        VERSION_TAG: ${{ steps.tags.outputs.version_tag }}
+        VERSION_TAG: ${{ steps.approval.outputs.version_tag }}
         TAG: ${{ inputs.tag }}
         REGISTRY: ${{ inputs.registry }}
         REPOSITORY: ${{ inputs.repository }}
         DIGEST: ${{ steps.build.outputs.digest }}
-        ALL_TAGS: ${{ steps.tags.outputs.tags }}
-        COMMIT_SHA: ${{ steps.checkout-id.outputs.commit_sha }}
+        COMMIT_SHA: ${{ steps.approval.outputs.commit }}
         BRANCH: ${{ github.ref_name }}
+        QUALIFIED_IMAGE_ID: ${{ steps.approval.outputs.image_config }}
+        FRONTEND_MANIFEST: ${{ steps.approval.outputs.frontend_manifest }}
+        CARRIER: ${{ steps.approval.outputs.carrier }}
+        RELEASE_TAG: ${{ steps.approval.outputs.release_tag }}
+        QUALIFICATION_RECEIPT: ${{ steps.approval.outputs.receipt_digest }}
       run: |
         set -euo pipefail
         safe="${VERSION_TAG}"
         file="build-metadata-${IMAGE_NAME}-${safe}.json"
         full_image="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}:${VERSION_TAG}"
         full_image_by_digest="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}@${DIGEST}"
+        all_tags="$full_image"
+        if [[ "$RELEASE_TAG" != "$VERSION_TAG" ]]; then all_tags="$all_tags,${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}:$RELEASE_TAG"; fi
         jq -n \
           --arg image_name "$IMAGE_NAME" \
           --arg version "$VERSION" \
@@ -315,10 +576,14 @@ jobs:
           --arg digest "$DIGEST" \
           --arg full_image "$full_image" \
           --arg full_image_by_digest "$full_image_by_digest" \
-          --arg all_tags "$ALL_TAGS" \
+          --arg all_tags "$all_tags" \
           --arg build_time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
           --arg commit_sha "$COMMIT_SHA" \
           --arg branch "$BRANCH" \
+          --arg qualified_image_id "$QUALIFIED_IMAGE_ID" \
+          --arg frontend_manifest_sha256 "$FRONTEND_MANIFEST" \
+          --arg carrier_manifest "$CARRIER" \
+          --arg qualification_receipt "$QUALIFICATION_RECEIPT" \
           '{
             image_name: $image_name,
             version: $version,
@@ -333,7 +598,9 @@ jobs:
             all_tags: $all_tags,
             build_time: $build_time,
             commit_sha: $commit_sha,
-            branch: $branch
+            branch: $branch,
+            app_mode: {image_config: $qualified_image_id, frontend_manifest_sha256: $frontend_manifest_sha256,
+              carrier_manifest: $carrier_manifest, qualification_receipt: $qualification_receipt, cpu: true, chromium: true}
           }' > "$file"
         {
           echo "safe_version=${safe}"
@@ -343,6 +610,6 @@ jobs:
     - name: Upload build metadata
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: build-metadata-${{ steps.image-name.outputs.name }}-${{ steps.meta.outputs.safe_version }}
+        name: build-metadata-${{ steps.approval.outputs.variant }}-${{ steps.meta.outputs.safe_version }}
         path: ${{ steps.meta.outputs.metadata_file }}
         retention-days: 90

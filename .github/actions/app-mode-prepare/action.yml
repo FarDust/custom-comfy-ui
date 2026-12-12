@@ -1,0 +1,274 @@
+name: Prepare verified App Mode frontend
+description: Build the pinned patched frontend and retain its exact content manifest
+inputs:
+  carrier:
+    description: Verified digest-pinned stock Comfy image (legacy jobs supply CARRIER)
+    required: false
+outputs:
+  packet:
+    description: Absolute path to the verified assembly directory
+    value: ${{ steps.assembly.outputs.packet }}
+  frontend_manifest:
+    description: SHA-256 of the complete frontend file manifest
+    value: ${{ steps.assembly.outputs.frontend_manifest }}
+runs:
+  using: composite
+  steps:
+    - name: Verify and check out the exact frontend
+      shell: bash
+      env:
+        FRONTEND_COMMIT: bbd4f88a9dd8e0f91d7b027d3f44b578b170e560
+        FRONTEND_TREE: 87f441fac51ef8520e7231b0701d43713f6a083e
+        FRONTEND_PATCH_SHA: fa44b111498e9136f3ae46f035d9f3ab34cfdf3d71ae1e511598218074591d14
+        FRONTEND_LOCK_BLOB: 271e6a8d73fc6cbb4ff1dda99b3e12d073aa358a
+      run: |
+        set -euo pipefail
+        work="$(mktemp -d "$RUNNER_TEMP/comfy-app-mode.XXXXXXXX")"
+        {
+          printf 'APP_QA_WORK=%s\n' "$work"
+          printf 'FRONTEND_COMMIT=%s\nFRONTEND_TREE=%s\n' "$FRONTEND_COMMIT" "$FRONTEND_TREE"
+          printf 'FRONTEND_PATCH_SHA=%s\nFRONTEND_LOCK_BLOB=%s\n' "$FRONTEND_PATCH_SHA" "$FRONTEND_LOCK_BLOB"
+        } >> "$GITHUB_ENV"
+        export GNUPGHOME="$work/gnupg"
+        mkdir -m 700 "$GNUPGHOME"
+        upstream_key="$GITHUB_WORKSPACE/tools/optional-reference-node/candidate/github-web-flow-signing-public.asc"
+        printf '%s  %s\n' 40ce89d21fb075092d256f9fbf62a1c19299d3282cb913d3e61d08235d0c491a \
+          "$upstream_key" | sha256sum -c -
+        gpg --batch --import "$upstream_key"
+        git init -q "$work/frontend"
+        git -C "$work/frontend" fetch --no-tags --depth=1 \
+          https://github.com/Comfy-Org/ComfyUI_frontend.git "$FRONTEND_COMMIT"
+        test "$(git -C "$work/frontend" rev-parse FETCH_HEAD)" = "$FRONTEND_COMMIT"
+        test "$(git -C "$work/frontend" rev-parse 'FETCH_HEAD^{tree}')" = 335c34e6fda096a535707cb1c695acc40c202fa2
+        if ! git -C "$work/frontend" verify-commit --raw FETCH_HEAD 2> "$work/frontend-signer.txt" ||
+           ! awk '/^\[GNUPG:\] VALIDSIG / { ok += ($NF == "968479A1AFF927E37D1A566BB5690EEEBB952194") } END { exit ok != 1 }' "$work/frontend-signer.txt"; then
+          echo 'Pinned ComfyUI frontend commit did not verify with the expected GitHub web-flow key' >&2
+          exit 1
+        fi
+        echo 'Verified the pinned upstream frontend commit signature'
+        git -C "$work/frontend" checkout -q --detach FETCH_HEAD
+        patch="$GITHUB_WORKSPACE/tools/optional-reference-node/candidate/frontend-v1.61.13.patch"
+        printf '%s  %s\n' "$FRONTEND_PATCH_SHA" "$patch" | sha256sum -c -
+        git -C "$work/frontend" apply --index --whitespace=error "$patch"
+        test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
+        test "$(git -C "$work/frontend" hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB"
+
+    - name: Prepare the approved public runner and toolchain
+      shell: bash
+      env:
+        CARRIER_INPUT: ${{ inputs.carrier }}
+      run: |
+        set -euo pipefail
+        work="$APP_QA_WORK"
+        umask 077
+        mkdir -p "$work/toolchain/node" "$work/toolchain-docker" "$work/browser/node_modules"
+        export DOCKER_CONFIG="$work/toolchain-docker"
+        stock="${CARRIER_INPUT:-${CARRIER:-}}"
+        [[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]
+        toolchain=mcr.microsoft.com/playwright@sha256:bc6ab0d6d44ff4826e4cb8c1e6d801e185bfc42bb0753f8e2a30efc70db054c7
+        [[ "$(id -u)" != 0 ]]
+        timeout 240 docker pull --platform linux/amd64 "$stock"
+        timeout 240 docker pull --platform linux/amd64 "$toolchain"
+        for ref in "$stock" "$toolchain"; do
+          docker image inspect "$ref" | jq -e --arg ref "$ref" \
+            'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
+             (.[0].RepoDigests | index($ref) != null)' >/dev/null
+        done
+        docker image inspect "$toolchain" | jq -e '(.[0].Config.Volumes // {}) == {}' >/dev/null
+        root="$(docker info --format '{{.DockerRootDir}}')"
+        [[ "$root" == /* && -d "$root" ]]
+        root_free="$(df -B1 --output=avail "$root" | tail -1)"
+        work_free="$(df -B1 --output=avail "$work" | tail -1)"
+        [[ "$root_free" =~ ^[[:space:]]*[0-9]+$ && "$work_free" =~ ^[[:space:]]*[0-9]+$ ]]
+        printf 'Post-carrier/toolchain pull free bytes: Docker=%s scratch=%s\n' "$root_free" "$work_free"
+        (( root_free >= 45 * 1024 * 1024 * 1024 && work_free >= 45 * 1024 * 1024 * 1024 )) || {
+          echo 'Insufficient runner storage after loading both exact immutable images' >&2; exit 1;
+        }
+        printf 'APP_QA_TOOLCHAIN_IMAGE=%s\n' "$toolchain" >> "$GITHUB_ENV"
+        curl --fail --silent --show-error --proto '=https' --max-time 180 \
+          --output "$work/toolchain/node.tar.xz" https://nodejs.org/dist/v26.8.2/node-v26.8.2-linux-x64.tar.xz
+        printf '%s  %s\n' 40e1d3225c1c9ae9a2671c98ecb9857e4d5555026394f348645676798840d5c5 \
+          "$work/toolchain/node.tar.xz" | sha256sum -c -
+        tar -xJf "$work/toolchain/node.tar.xz" --strip-components=1 -C "$work/toolchain/node"
+        curl --fail --silent --show-error --proto '=https' --max-time 180 \
+          --output "$work/toolchain/pnpm.tgz" https://registry.npmjs.org/pnpm/-/pnpm-12.23.0.tgz
+        test "sha512-$(openssl dgst -sha512 -binary "$work/toolchain/pnpm.tgz" | openssl base64 -A)" = \
+          'sha512-AtqU/68TP0YHQyKv5VL5DUC19xriWa77zNrMUIWx1hfpjWXgEx9XSLm2dEWXjuUFXX1ZpHPx7vDVBIVP781ZdQ=='
+        # pnpm 12's JS entry delegates to a platform executable. Install the
+        # corresponding pinned payload so the wrapper never has to fetch it.
+        [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 && "$(getconf GNU_LIBC_VERSION)" == "glibc "* ]]
+        pnpm_package="$work/toolchain/pnpm/package"
+        pnpm_native="$pnpm_package/node_modules/@pnpm/exe.linux-x64"
+        mkdir -p "$pnpm_package"
+        tar -xzf "$work/toolchain/pnpm.tgz" --strip-components=1 -C "$pnpm_package"
+        jq -e '.name == "pnpm" and .version == "12.23.0" and .bin.pnpm == "pnpm" and
+          .optionalDependencies["@pnpm/exe.linux-x64"] == "12.23.0"' "$pnpm_package/package.json" >/dev/null
+        [[ -f "$pnpm_package/bin/pnpm.mjs" && ! -L "$pnpm_package/bin/pnpm.mjs" ]]
+        curl --fail --silent --show-error --proto '=https' --max-time 180 \
+          --output "$work/toolchain/pnpm-linux-x64.tgz" \
+          https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.23.0.tgz
+        test "sha512-$(openssl dgst -sha512 -binary "$work/toolchain/pnpm-linux-x64.tgz" | openssl base64 -A)" = \
+          'sha512-vu/N1nUJxLA0IIumbxL/rR6leGA+++SQY0XL+5KPJ1O2kyvzJoLQYL1ibLGO7TRqsZ90wclboEdhIIWvr3Qsig=='
+        mkdir -p "$pnpm_native"
+        tar -xzf "$work/toolchain/pnpm-linux-x64.tgz" --strip-components=1 -C "$pnpm_native"
+        jq -e '.name == "@pnpm/exe.linux-x64" and .version == "12.23.0" and
+          .os == ["linux"] and .cpu == ["x64"] and .libc == ["glibc"]' "$pnpm_native/package.json" >/dev/null
+        cat > "$work/toolchain/node/bin/pnpm" <<'PNPM'
+        #!/bin/sh
+        set -eu
+        bin_dir=${0%/*}
+        package="$bin_dir/../../pnpm/package"
+        native="$package/node_modules/@pnpm/exe.linux-x64/pnpm"
+        if ! [ -f "$native" ] || [ -L "$native" ] || ! [ -x "$native" ]; then
+          echo 'Pinned pnpm Linux x64 executable is missing or invalid' >&2
+          exit 1
+        fi
+        exec "$bin_dir/node" "$package/bin/pnpm.mjs" "$@"
+        PNPM
+        chmod 755 "$work/toolchain/node/bin/pnpm"
+        # Browser dependencies come directly from the same signed lock and never
+        # from the fetched frontend's writable installation or build output.
+        browser_pkg() {
+          local name="$1" url="$2" integrity="$3" destination="$work/browser/node_modules/$1"
+          local archive="$work/toolchain/browser-package.tgz"
+          mkdir -p "$destination"
+          curl --disable --fail --silent --show-error --proto '=https' --max-redirs 0 --max-time 60 \
+            --max-filesize 16777216 --output "$archive" "$url"
+          test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = "$integrity"
+          grep -Fq -- "sha512-$integrity" "$work/frontend/pnpm-lock.yaml"
+          tar -xzf "$archive" --no-same-owner --no-same-permissions --strip-components=1 -C "$destination"
+          jq -e --arg name "$name" '.name == $name and .version == "1.63.0"' "$destination/package.json" >/dev/null
+        }
+        browser_pkg @playwright/test https://registry.npmjs.org/@playwright/test/-/test-1.63.0.tgz \
+          'oxMK4vllB9RK5NQ2l1pq1IfOf2AvnEuj/vYGDj0H2nMtmtZpKtCwt/l00GEO6xjGfpBNAvjovvYdCm50dRQkpQ=='
+        browser_pkg playwright https://registry.npmjs.org/playwright/-/playwright-1.63.0.tgz \
+          '+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg=='
+        browser_pkg playwright-core https://registry.npmjs.org/playwright-core/-/playwright-core-1.63.0.tgz \
+          'rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg=='
+        cp tools/optional-reference-node/candidate/hosted_browser.mts "$work/browser/hosted_browser.mts"
+
+    - name: Fetch only lock-bound packages and build in isolated containers
+      shell: bash
+      run: |
+        set -euo pipefail
+        work="$APP_QA_WORK"
+        umask 077
+        export DOCKER_CONFIG="$work/toolchain-docker"
+        owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        mkdir "$work/fetch-input" "$work/fetch-output" "$work/build-output"
+        git -C "$work/frontend" archive "$FRONTEND_TREE" -- pnpm-lock.yaml pnpm-workspace.yaml patches |
+          tar -xf - --no-same-owner --no-same-permissions -C "$work/fetch-input"
+        test "$(git hash-object "$work/fetch-input/pnpm-lock.yaml")" = "$FRONTEND_LOCK_BLOB"
+        git -C "$work/frontend" archive --output="$work/frontend.tar" "$FRONTEND_TREE"
+
+        fixture=
+        retire() {
+          if [[ -n "$fixture" ]]; then
+            test "$(docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}}' "$fixture")" = "$owner" || return 1
+            docker rm --force "$fixture" >/dev/null || return 1
+            test -z "$(docker ps -a --filter "id=$fixture" --format '{{.ID}}')" || return 1
+            fixture=
+          fi
+        }
+        settle_exit() {
+          local status=$?
+          trap - EXIT
+          if ! retire; then
+            echo "Owned frontend containment did not retire" >&2
+            status=1
+          fi
+          exit "$status"
+        }
+        trap settle_exit EXIT
+        run_sandbox() {
+          local phase="$1" network="$2" writable="$3" program="$4"
+          shift 4
+          local expected_ro
+          if [[ "$phase" == fetch ]]; then
+            expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/fetch-input"               '[[$tools, "/toolchain"], [$input, "/input"]] | sort')"
+          else
+            expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/frontend.tar" --arg fetch "$work/fetch-output"               '[[$tools, "/toolchain"], [$input, "/source.tar"], [$fetch, "/fetch"]] | sort')"
+          fi
+          fixture="$(docker create --pull=never --network "$network" --read-only --cgroupns private --no-healthcheck \
+            --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --cpus 2 --memory 6g --memory-swap 6g --pids-limit 512 \
+            --log-driver local --log-opt max-size=2m --log-opt max-file=1 \
+            --label "io.fardust.comfyui.qa=$owner" \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+            --mount "type=bind,source=$work/toolchain,target=/toolchain,readonly" \
+            --mount "type=bind,source=$writable,target=/output" "$@" \
+            --env HOME=/tmp --env CI=true --env PATH=/toolchain/node/bin:/usr/bin:/bin \
+            --env DISTRIBUTION=localhost --env USE_PROD_CONFIG=true --env ENABLE_MINIFY=true \
+            --env "FRONTEND_COMMIT_HASH=$FRONTEND_COMMIT" \
+            --entrypoint /bin/sh "$APP_QA_TOOLCHAIN_IMAGE" -eu -c "$program")"
+          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
+          docker inspect "$fixture" | jq -e --arg path "$writable" --arg net "$network" --argjson ro "$expected_ro" \
+            'length == 1 and .[0].HostConfig.ReadonlyRootfs and .[0].HostConfig.NetworkMode == $net and
+             (.[0].Mounts | all(.Type == "tmpfs" or .Type == "bind")) and
+             (([.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | [.Source, .Destination]] | sort) == $ro) and
+             ([.[0].Mounts[] | select(.Type == "bind" and .RW)] |
+              length == 1 and .[0].Source == $path and .[0].Destination == "/output")' >/dev/null
+          # Never forward guest text as a GitHub workflow command.
+          if ! timeout 480 docker start --attach "$fixture" >/dev/null 2>&1 ||
+             [[ "$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$fixture")" != 'false 0' ]]; then
+            echo "Isolated frontend $phase failed" >&2
+            return 1
+          fi
+          retire
+        }
+        run_sandbox fetch bridge "$work/fetch-output" '
+          test "$(node --version)" = v26.8.2
+          test "$(pnpm --version)" = 12.23.0
+          cp -a /input/. /output/
+          cd /output
+          pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store
+        ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
+        run_sandbox build none "$work/build-output" '
+          mkdir /output/frontend /output/store
+          tar -xf /source.tar --no-same-owner --no-same-permissions -C /output/frontend
+          cp -a /fetch/store/. /output/store/
+          cd /output/frontend
+          pnpm install --offline --frozen-lockfile --store-dir /output/store
+          pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
+            src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts
+          pnpm build
+        ' --mount "type=bind,source=$work/frontend.tar,target=/source.tar,readonly" \
+          --mount "type=bind,source=$work/fetch-output,target=/fetch,readonly"
+        test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
+        git -C "$work/frontend" diff --exit-code
+
+    - name: Assemble and fingerprint the verified packet
+      id: assembly
+      shell: bash
+      run: |
+        set -euo pipefail
+        work="$APP_QA_WORK"
+        packet="$work/assembly"
+        mkdir -p "$packet/frontend" "$packet/nodes"
+        dist="$work/build-output/frontend/dist"
+        [[ -d "$dist" && ! -L "$dist" ]]
+        test "$(realpath "$dist")" = "$dist"
+        test -z "$(find "$dist" ! -type d ! -type f -print -quit)"
+        test -f "$dist/index.html"
+        cp -a "$dist" "$packet/frontend/site"
+        cp tools/optional-reference-node/candidate/COPYING "$packet/frontend/COPYING"
+        cp tools/optional-reference-node/comfy_extension/__init__.py "$packet/nodes/optional_reference.py"
+        cp tools/protected-mask-node/comfy_extension/__init__.py "$packet/nodes/protected_mask.py"
+        jq -n --arg commit "$FRONTEND_COMMIT" --arg tree "$FRONTEND_TREE" \
+          --arg patch "$FRONTEND_PATCH_SHA" --arg lock "$FRONTEND_LOCK_BLOB" \
+          '{upstream:"Comfy-Org/ComfyUI_frontend",commit:$commit,tree:$tree,patch_sha256:$patch,
+            lock_blob:$lock,node:"26.8.2",pnpm:"12.23.0",command:"pnpm build",
+            distribution:"localhost",production_config:true,minification:true}' > "$packet/frontend/provenance.json"
+        (
+          cd "$packet/frontend"
+          find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z |
+            xargs -0 sha256sum > SHA256SUMS
+        )
+        manifest="$(sha256sum "$packet/frontend/SHA256SUMS" | cut -d ' ' -f1)"
+        # Only trusted host assembly survives; remove the closed guest work trees.
+        for scratch in "$work/fetch-output" "$work/build-output"; do
+          test "$(realpath "$scratch")" = "$scratch"
+          rm -rf -- "$scratch"
+          test ! -e "$scratch"
+        done
+        printf 'packet=%s\nfrontend_manifest=%s\n' "$packet" "$manifest" >> "$GITHUB_OUTPUT"

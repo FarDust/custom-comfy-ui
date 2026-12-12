@@ -1,0 +1,80 @@
+name: Derive the immutable image tags
+description: Bind the normalized deployment tags to the confirmed signed carrier repository
+inputs:
+  registry:
+    description: Trusted release registry
+    required: true
+  repository:
+    description: Trusted release repository
+    required: true
+  image:
+    description: Trusted release image
+    required: true
+  version:
+    description: Trusted release version
+    required: true
+  tag:
+    description: Trusted release tag
+    required: true
+  carrier:
+    description: Trusted release carrier
+    required: true
+outputs:
+  tags:
+    description: All immutable registry references
+    value: ${{ steps.tags.outputs.tags }}
+  base_name:
+    description: Authorized registry repository
+    value: ${{ steps.tags.outputs.base_name }}
+  version_tag:
+    description: Normalized version tag
+    value: ${{ steps.tags.outputs.version_tag }}
+  release_tag:
+    description: Normalized release tag
+    value: ${{ steps.tags.outputs.release_tag }}
+  local_tag:
+    description: Local image tag
+    value: ${{ steps.tags.outputs.local_tag }}
+runs:
+  using: composite
+  steps:
+    - name: Generate immutable version tags
+      id: tags
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        REPOSITORY: ${{ inputs.repository }}
+        IMAGE_NAME: ${{ inputs.image }}
+        RAW_VERSION: ${{ inputs.version }}
+        RAW_TAG: ${{ inputs.tag }}
+        CARRIER: ${{ inputs.carrier }}
+      run: |
+        set -euo pipefail
+        base_name="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}"
+
+        test "$base_name" = "${CARRIER%@*}"
+
+        sanitize_tag () {
+          local t="$1"
+          t="$(echo "$t" | tr '[:upper:]' '[:lower:]')"
+          t="$(echo "$t" | sed -E 's#[^a-z0-9_.-]+#-#g; s/^-+//; s/-+$//; s/-+/-/g')"
+          echo "${t:0:128}"
+        }
+
+        version="$(sanitize_tag "$RAW_VERSION")"
+        tag="$(sanitize_tag "$RAW_TAG")"
+        [[ "$version" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ && "$tag" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ ]]
+
+        tags=("$base_name:$version")
+        if [ "$tag" != "$version" ]; then
+          tags+=("$base_name:$tag")
+        fi
+
+        tags_str=$(IFS=','; echo "${tags[*]}")
+        {
+          echo "tags=$tags_str"
+          echo "base_name=$base_name"
+          echo "version_tag=$version"
+          echo "release_tag=$tag"
+          echo "local_tag=local-validate-${IMAGE_NAME}:candidate"
+        } >> "$GITHUB_OUTPUT"

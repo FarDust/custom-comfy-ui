@@ -59,6 +59,15 @@ class GitHubTagResponse(BaseModel):
 GitHubTagResponse.model_rebuild()
 
 
+class AppModeEvidence(BaseModel):
+    image_config: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    frontend_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    carrier_manifest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    qualification_receipt: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    cpu: bool = Field(strict=True)
+    chromium: bool = Field(strict=True)
+
+
 class BuildMetadata(BaseModel):
     image_name: str = Field(min_length=1)
     version: str = Field(min_length=1)
@@ -71,6 +80,7 @@ class BuildMetadata(BaseModel):
     full_image_by_digest: str = Field(min_length=1)
     all_tags: str = Field(min_length=1)
     commit_sha: str = Field(min_length=40, max_length=40)
+    app_mode: AppModeEvidence
 
 
 def parse_semver_tag(tag: str) -> tuple[int, int, int]:
@@ -229,10 +239,13 @@ def build_release_notes(
         f"- Signed annotated tag object: `{expected_tag_sha}`",
         f"- Verified agent GPG primary fingerprint: `{signer_fpr}`",
         "",
+        "The signed Git revision contains the App Mode frontend's corresponding source patch, license, and build instructions.",
+        "",
         "## Published Docker Images",
         "",
     ]
     seen_images: set[str] = set()
+    frontend_manifest: str | None = None
     for path in files:
         meta = BuildMetadata.model_validate_json(path.read_text(encoding="utf-8"))
         if not meta.push:
@@ -254,6 +267,12 @@ def build_release_notes(
         if meta.image_name in seen_images:
             raise RuntimeError(f"Duplicate metadata for image {meta.image_name!r}.")
         seen_images.add(meta.image_name)
+        if not (meta.app_mode.cpu and meta.app_mode.chromium):
+            raise RuntimeError(f"{path.name}: native App Mode CPU and Chromium must both pass.")
+        if frontend_manifest is None:
+            frontend_manifest = meta.app_mode.frontend_manifest_sha256
+        elif meta.app_mode.frontend_manifest_sha256 != frontend_manifest:
+            raise RuntimeError(f"{path.name}: App Mode frontend manifest differs between release variants.")
 
         lines.extend(
             [
@@ -265,6 +284,10 @@ def build_release_notes(
                 "",
                 f"- Digest: `{meta.digest}`",
                 f"- Tags: `{meta.all_tags}`",
+                f"- CPU and Chromium tested OCI config: `{meta.app_mode.image_config}`",
+                f"- Signed stock carrier manifest: `{meta.app_mode.carrier_manifest}`",
+                f"- Qualification receipt SHA-256: `{meta.app_mode.qualification_receipt}`",
+                f"- App Mode frontend manifest SHA-256: `{meta.app_mode.frontend_manifest_sha256}`",
                 "",
             ]
         )

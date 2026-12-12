@@ -1,4 +1,4 @@
-# ADR: Package the optional-reference App Mode candidate
+# ADR: Package the optional-reference App Mode runtime
 
 ## Context
 
@@ -12,25 +12,28 @@ frontend remains based on the Core-paired 1.61.13 pin.
 ## Decision
 
 Build the reviewed frontend with upstream's frozen pnpm workspace and consume
-its site using Core's `--front-end-root` override. The candidate overlay consumes
-one signed-release carrier by immutable image digest and adds the verified site,
-the optional-reference extension and the protected-mask extension. Core and its
-official wheel stay installed as in the carrier. The carrier supports the
-same Core source, PyTorch, Manager, model paths and mounted addon layout.
+its site using Core's `--front-end-root` override. The standard and CUDA recipes
+both publish their `app-mode-enabled` target. The existing stock target remains
+the default for direct builds. Both packaged variants share a small Python
+launcher that replaces itself with the original Core command. The official
+frontend wheel, Gallery settings, Python and Torch versions and existing
+model paths carry forward in both targets. The two extensions are packaged outside stock discovery.
 
-The [candidate Dockerfile](../../tools/optional-reference-node/candidate/Dockerfile)
-lives outside the default `images` discovery. Its assembly context contains
-only the packaged frontend and the two extension modules. The saved r4
-workflow is kept in private qualification custody because its
-application inputs are not part of the image. The published example in
-`workflows/` serves its separate existing purpose.
+The workflow in this repository verifies the pinned upstream frontend commit and
+builds one identical content manifest per variant on the existing image matrix.
+Each image verifies the complete manifest, the two pinned node sources, the
+license and activation configuration with networking disabled. The isolated
+Chromium fixture serves those bytes from the same
+image config witnessed by the native CPU queue.
 
-The registry points to the carrier from a verified, signed release record.
-`v1.7.0` is the first carrier line with Core `96489a738aa2b10cf8505d63348543d5d9e0595a`.
-Its standard and CUDA runtime image digests are independent inputs. Each
-candidate stays as a local image ID in the deliberately named test run.
-The candidate Dockerfile and tests require neither PyPI or npm publication
-nor a separate repository or image registry.
+The original [carrier Dockerfile](../../tools/optional-reference-node/candidate/Dockerfile)
+remains available for a manual historical comparison against signed v1.7.0.
+The canonical matrix builds the current release overlay on the exact signed
+v1.8.0 stock carrier for each image variant. Each lock binds its annotated
+tag, commit, manifest, and ordered OCI layers. It checks that the stock
+recipes, configuration, Gallery inputs, and ignored paths still match that
+commit. A future stock change requires its own reviewed and signed stock
+carrier before advancing the overlay's lock. The private workflow and its inputs remain in private custody.
 
 [Core CLI](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/comfy/cli_args.py),
 [Core frontend manager](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/app/frontend_management.py),
@@ -100,6 +103,19 @@ docker buildx build --load --network=none \
   -f tools/optional-reference-node/candidate/Dockerfile "$assembly"
 ```
 
+For a current source build, use the verified packet as a named context. Select
+either canonical Dockerfile and build its opt-in target.
+
+```bash
+docker buildx build --load \
+  --target app-mode-enabled \
+  --build-context "app-mode-packet=$verified_packet" \
+  --build-context "stock=docker-image://$verified_carrier_digest_reference" \
+  --build-arg "FRONTEND_MANIFEST_SHA256=$verified_frontend_manifest_sha256" \
+  --tag local-only/comfy-app-mode:review \
+  --file "$canonical_recipe" .
+```
+
 Use the existing registry identity if the verified carrier is absent from the
 admitted builder. The candidate build reads that immutable carrier and uses
 only the local assembly packet. No registry write or release step is required.
@@ -110,95 +126,116 @@ only the local assembly packet. No registry write or release step is required.
 
 ## Verification and release boundary
 
-The [Comfy App Mode r4 candidate workflow](../../.github/workflows/app-mode-r4-candidate.yml)
-runs on a public standard Ubuntu runner for same-repository pull requests
-targeting `main` when a qualification input changes. It tests the exact PR
-head. The ordinary pull request event makes this check available before the
-workflow reaches the default branch. Once it is on the default branch,
-maintainers can also dispatch it on a chosen ref. The workflow cancels older
-runs for the same PR or manual ref. A skipped job is not qualification
-evidence. Its 25-minute cap has a comparable gross cost of USD 0.30 before
-the public standard-runner allowance. It grants read-only checkout access,
-uses the anonymous public carrier digest and preserves only CI logs and
-summary. It takes no private workflow or data as input.
+The ordinary [PR matrix](../../.github/workflows/deploy-to-gcp.yml) and
+[signed-tag build matrix](../../.github/workflows/reusable-build.yml) use the
+same [builder](../../.github/actions/app-mode-prepare/action.yml) and
+[witness](../../.github/actions/app-mode-qualify/action.yml). The PR matrix has
+contents-read access and retains the existing 25-minute cap and runner count.
+The release uses the same matrix as previous signed releases and keeps the
+same cap. Two image jobs at the cap cost $0.60 gross at $0.012 per minute before
+the public standard-runner allowance. The existing limits remain the budget,
+and actual extended matrix wall time requires measurement in the first run.
 
-The workflow verifies the pinned carrier tag with the pinned public signing
-key and checks the published release identity and image digest through the
-repository's contents-read Actions token. That token is limited to the release
-lookup step and sent only to its fixed GitHub API URL. The exact upstream
-frontend commit and tree are checked with Git and the pinned
-[GitHub web-flow verification key](https://github.com/web-flow.gpg).
-The workflow also verifies the frontend patch and lockfile. The exact
-frontend delta is supplied under its upstream GPL terms next to `COPYING`.
-Before preparing the build, the job confirms its checked-out Git HEAD
-matches the PR head or the dispatched commit. The initial log records that
-commit, the workflow source commit and the PR number when applicable. The
-successful job summary pairs those identifiers with the frontend manifest.
-The builder compiles in an isolated network namespace after fetching the
-locked dependencies. The candidate image stays local with no published ports.
-The witness runs Chromium under the standard runner user in the candidate's
-network namespace, using the otherwise genuine runtime and a synthetic input.
-The workflow opens the Docker-owned namespace by its sandbox identity first,
-then compares the pinned file descriptor with the network namespace reported
-by the exact fixture generation before entering it. The launcher closes that
-descriptor before running Chromium as the standard runner user.
-This path does not require the upstream DevTools extension. The existing
-upstream browser regression with its fixture-supplied metadata remains part
-of the frontend patch and a distinct test.
+The regular image checks retain default Gallery and mounted node verification.
+They also start the same tested OCI config again with the feature at its image
+default, checking both App Mode node schemas are absent after opt-in qualification.
+The opt-in fixture serves the patched frontend on isolated loopback and verifies
+real node registrations and native CPU queues. It uses synthetic files for the
+stock and optional upload controls, clear, preview, reopen and definition
+refresh. It exercises the upstream returning-user context. First-use onboarding
+and the full private model-bearing workflow require independent acceptance.
 
-The hosted gate checks served assets, both real node registrations and the
-protected-mask and reference CPU queue cases. Manager enumerates the carrier's
-external custom-node search root at startup. The hosted fixture creates only an
-empty config/comfy/custom_nodes tree under a fresh runner-owned directory,
-binds it at /data read-only, and verifies the bind before starting. Both
-qualification nodes load from the candidate image, and temporary images,
-workflows and Manager user state use the existing writable tmpfs mounts.
-The workflow verifies service readiness on the isolated loopback with a bounded
-probe targeted by Docker container ID. For a failed CPU phase, the job records the command exit,
-available PID and cgroup
-memory samples, and the owned container's terminal state and recent events
-before cleanup. The 4 GiB RAM, no additional swap and 256 PID limits match
-the stock protected-mask witness. Both native queue witnesses keep their
-existing time limits. The Chromium witness checks the
-genuine stock and optional App Mode pickers with separate trusted clicks,
-file uploads and previews, optional clear, workflow serialization and reopen,
-and normal definition refresh. The hosted witness waits for the upstream
-loading overlay to clear before loading its graph. It records and rechecks
-the two upstream returning-user onboarding settings through Core's loopback
-API in the disposable carrier. It rejects visible dialogs and requires both
-enabled pickers to receive pointer hits. Its bounded diagnostics record
-control and event states without capturing files or page contents.
-First-use onboarding dismissal is outside this returning-user witness.
-The full private r4, which carries
-editing prompts and model references, needs its own authorized qualification.
+### Frontend build and browser isolation
 
-[Workflow event semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows),
-[standard runner pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing).
+The hosted runner verifies and loads the chosen stock image and the Linux/amd64
+Playwright 1.63.0 Noble image by digest. The browser image manifest is
+`sha256:bc6ab0d6d44ff4826e4cb8c1e6d801e185bfc42bb0753f8e2a30efc70db054c7`.
+Its compressed layers total 955,790,767 bytes. The runner checks at least
+45 GiB free in both Docker storage and runner scratch after both pulls and
+before executing package code. Preserve this floor if the OCI exporter needs
+another copy of the base. Record actual allocation and remaining room before
+treating hosted qualification as complete.
 
-- Use a non-publishing qualification named `Comfy App Mode r4 candidate` in
-  an admitted disposable Linux workspace. Keep the existing PR image builders
-  and release jobs on their current paths. Workspace install, bundled build
-  and Chromium timing are unmeasured. Record the first scoped PR run before
-  extending this check to other paths or adding another trigger. Use synthetic
-  files and independent input and output directories. Start one candidate by
-  local image ID and exercise its packaged node copies on its isolated loopback.
-- Run frontend Vitest for `useLoaderDropIndicator` and `missingMediaScan`,
-  type checking and the `uploads and clears an optional custom image from app
-  mode` Playwright scenario from the exact patched source. That browser test
-  uses synthetic node metadata. Separately start the packaged Core with the
-  two genuine native classes and verify `/object_info`, including the empty
-  value, stock `image_upload` and the protected-mask schema. Serve the built
-  site from the image. Compare fetched entry point and assets with the
-  frontend manifest and read the image labels. Core reports the installed
-  wheel in package inventory, and does not identify this custom root as a
-  bundled frontend version. That inventory alone is insufficient evidence.
-- Verify stock picker behavior, the required base image, two prompts, and the
-  optional picker with absence, upload, clear, reopen, and live definition
-  refresh. Record the outgoing prompt and the real registered node schema.
-  Use a synthetic model-free queue for absent, selected and malformed files
-  with the protected-mask checks. Verify the affected output fails on an
-  invalid filename, and distinguish independent roots. A model-bearing r4
-  render is a separate acceptance gate, not part of CPU packaging QA.
+The reviewed Git tree and pinned tools enter containers through read-only
+mounts. The dependency-fetch phase gets the lock, workspace metadata and
+patches with scripts and pnpmfile disabled, plus one scoped writable store.
+The build phase uses that store read-only, with networking disabled and its
+own writable build directory. Neither phase gets the repository checkout,
+Actions command files or Docker socket. The host checks the contained output
+and generates the frontend manifest after the guest closes.
+
+The browser harness uses the lock-pinned Playwright packages independently of
+the frontend's writable dependency installation. Chromium shares only the
+owned Core fixture's network namespace and uses separate mounts and process
+space. Guest output stays off the workflow command stream. The host releases
+the fixtures and records the results only after their checked exits.
+
+### Publication and artifact custody
+
+Each credential-free qualification job exports one build to both the local
+Docker store and an OCI layout. It binds the manifest's config digest to the
+image actually used for CPU, Chromium and the default-startup check. The seal
+checks the exact ordered inherited layers and uncompressed diff IDs, preserved
+stock runtime fields, and the expected launcher, environment and label changes.
+
+A separate verifier job retains contents-read and Actions-read permissions. It
+validates the same-run artifact ID, digest, source commit and declared byte
+limit. It checks the signed carrier, manifest and each delta file against
+the qualification receipt and config. Streaming verification binds each new
+gzip blob to its tested diff ID within a 256 MiB expansion limit.
+
+Only the publisher receives the registry identity. A clean runner validates
+the verifier's bounded approval, independently checks the same GitHub artifact
+identity, then matches its downloaded files to the approved hashes. The job
+uses inline data checks and pinned actions and tools. It does not check out
+repository code, load or execute an image, or run its dependencies.
+It resolves the existing base blobs in the
+same authorized repository and publishes with ORAS v1.3.0. The registry client
+is a CNCF project under Apache-2.0, with 2,530 GitHub stars at selection
+(the adoption threshold is 1,000). Its official Linux archive is pinned by
+SHA-256. A mismatched immutable tag stops publication. An exact matching tag
+can be retained on resume. Every immutable alias is read back by manifest
+digest. GitHub Release creation and floating promotion remain gated on both
+variants. The previous signed images remain available for rollback.
+
+The base images already account for 11,702,870,832 compressed layer bytes
+combined. Full-image transfer would exceed the repository cache's nominal
+10 GB, and GitHub Actions storage shares the account's Packages allowance.
+The handoff uses the existing GitHub Actions artifact mechanism and only sends
+the OCI delta, with one day of retention. The hard limit is 64 MiB per variant,
+plus at most 64 KiB archive overhead per artifact. The account's existing storage
+allowance and budget settings govern the transfer. Repository artifact totals
+alone do not establish account-wide headroom. At the
+maximum this is less than $0.0012 gross per run at $0.25 per GB-month for one day.
+The configured standard jobs add no new cloud service. The full comparable
+runner maximum is 82 minutes or $0.984 gross at $0.012 per minute, and standard
+public GitHub-hosted runner compute is covered by the provider's public
+allowance. If GitHub rejects the upload or the exact layer prefix or declared
+cap fails verification, publication stops before registry authentication.
+
+[GitHub Actions artifact storage](https://docs.github.com/en/billing/concepts/product-billing/github-actions),
+[Docker multiple exporters](https://docs.docker.com/build/exporters/#multiple-exporters),
+[ORAS v1.3.0](https://github.com/oras-project/oras/releases/tag/v1.3.0).
+
+### Activation and rollback
+
+Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an
+isolated opt-in instance. The native release witness uses this same setting
+with the standard container command. An omitted setting or `false` starts
+stock Core with the original arguments. Other setting values fail at startup.
+
+Core first loads its stock `extra_model_paths.yaml`, then applies explicitly
+supplied configurations in order. Keep prior path arguments and mounts in place.
+The launcher appends the packaged custom-node directory with ordinary search
+priority after any existing additional configurations. It rejects a second
+copy of its configuration or an explicit frontend override while enabled.
+Inspect the rendered deployment for duplicate copies of the same node
+packages. Input, output, user, model and catalog locations follow their existing
+settings. Use a reviewed scoped restart with the feature setting. To reverse
+the opt-in, set it to `false` or remove it and reapply the verified specification.
+Keep the previous image digest for image rollback and exercise stock startup,
+Gallery darkness and the existing storage and mobile contracts before expanding
+exposure.
 
 The frontend is GPL-3.0-only. The custom-comfy-ui project is MIT. Preserve
 the frontend's own terms and upstream notices. Before any distribution of

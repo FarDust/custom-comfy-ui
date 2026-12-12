@@ -7,6 +7,7 @@ on:
     branches: [ develop, staging, release/* ]
     paths:
       - 'images/**'
+      - '.github/actions/app-mode-*/**'
       - 'config/**'
       - 'scripts/**'
       - 'tests/**'
@@ -20,6 +21,7 @@ on:
     branches: [ main, master, develop, staging ]
     paths:
       - 'images/**'
+      - '.github/actions/app-mode-*/**'
       - 'config/**'
       - 'scripts/**'
       - 'tests/**'
@@ -60,7 +62,7 @@ jobs:
         enable-cache: true
 
     - name: Run image and workflow contract tests
-      run: uv run --python 3.12 --with pytest --with pyyaml --with httpx --with pydantic --with pydantic-settings --with typer --with rich pytest -q tests
+      run: uv run --python 3.12 --with pytest --with pyyaml --with httpx --with pydantic --with pydantic-settings --with typer --with rich python -m pytest -q tests
 
     - name: Run inpaint-run tests
       working-directory: tools/inpaint-run
@@ -140,11 +142,28 @@ jobs:
           echo "local_tag=local-validate-${dir_name}:candidate"
         } >> "$GITHUB_OUTPUT"
 
+    - name: Verify the signed stock carrier
+      id: carrier
+      uses: ./.github/actions/app-mode-carrier
+      with:
+        dockerfile: ${{ matrix.dockerfile }}
+
+    - name: Prepare the reviewed App Mode frontend
+      id: app-mode
+      uses: ./.github/actions/app-mode-prepare
+      with:
+        carrier: ${{ steps.carrier.outputs.reference }}
+
     - name: Build candidate Docker image without pushing
       uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
       with:
         context: .
         file: ${{ matrix.dockerfile }}
+        target: app-mode-enabled
+        build-contexts: |
+          app-mode-packet=${{ steps.app-mode.outputs.packet }}
+          stock=docker-image://${{ steps.carrier.outputs.reference }}
+        build-args: FRONTEND_MANIFEST_SHA256=${{ steps.app-mode.outputs.frontend_manifest }}
         push: false
         load: true
         tags: ${{ steps.image-name.outputs.local_tag }}
@@ -162,17 +181,29 @@ jobs:
         version: "0.12.5"
         python-version: "3.12"
 
+    - name: Qualify the built App Mode image
+      id: app-mode-witness
+      uses: ./.github/actions/app-mode-qualify
+      with:
+        image: ${{ steps.image-name.outputs.local_tag }}
+        frontend_manifest: ${{ steps.app-mode.outputs.frontend_manifest }}
+        activation: packaged
+
     - name: Verify candidate image runtime and CPU HTTP startup
       shell: bash
       env:
+        QUALIFIED_IMAGE_ID: ${{ steps.app-mode-witness.outputs.image_id }}
         LOCAL_TAG: ${{ steps.image-name.outputs.local_tag }}
         DOCKER_CONFIG: ${{ runner.temp }}/candidate-smoke-docker
         COMFYUI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         COMFYUI_PR_DOCKERFILE: ${{ matrix.dockerfile }}
       run: |
         set -euo pipefail
+        [[ "$QUALIFIED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+        test "$(docker image inspect --format '{{.Id}}' "$LOCAL_TAG")" = "$QUALIFIED_IMAGE_ID"
         mkdir -m 700 "$DOCKER_CONFIG"
-        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG" --qualify-protected-mask
+        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG" --qualify-protected-mask --verify-app-mode-dark
+
 
   determine-version:
     if: ${{ github.event_name != 'pull_request' }}
@@ -205,6 +236,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read
     strategy:
       fail-fast: true
       matrix:
