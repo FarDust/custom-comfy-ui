@@ -13,8 +13,8 @@ COPY --from=output-gallery-web /build/output-gallery/comfy_extension/web/ /
 # Pinned Python 3.12 + PyTorch 2.10.0 CUDA 12.8 / cuDNN 9 base; as decided in docs/adr/comfyui_python312_cuda128_image_adr.md
 FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca
 
-ARG COMFYUI_TAG=v0.47.0
-ARG COMFYUI_COMMIT=4ff9e8438fef74e5953a852e9ce22b738f0c837a
+ARG COMFYUI_TAG=v0.48.0
+ARG COMFYUI_COMMIT=96489a738aa2b10cf8505d63348543d5d9e0595a
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_PREFER_BINARY=1 \
@@ -66,7 +66,7 @@ RUN --mount=type=bind,source=tools/output-gallery,target=/tmp/output-gallery \
     rm -f /tmp/constraints-cu128.txt /tmp/requirements-mounted-manager.txt /tmp/requirements-wan-video-wrapper.txt /tmp/output-gallery-constraints.txt
 
 # Bound signature allocations during subgraph expansion; see docs/adr/comfyui_gallery_cache_adr.md.
-RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-cache-patch \
+RUN --mount=type=bind,source=images/patches/comfyui-v0.48.0,target=/tmp/comfy-cache-patch \
     cd "${ROOT}" && \
     sha256sum -c /tmp/comfy-cache-patch/before.sha256 && \
     git apply --check /tmp/comfy-cache-patch/cache-signature-fragments.patch /tmp/comfy-cache-patch/origin-middleware-dns.patch && \
@@ -76,12 +76,17 @@ RUN --mount=type=bind,source=images/patches/comfyui-v0.47.0,target=/tmp/comfy-ca
     python /tmp/comfy-cache-patch/verify_origin_middleware.py "${ROOT}/server.py"
 
 RUN python -c "\
+from importlib.metadata import version; \
 import sys, aiohttp, av, bitsandbytes, cv2, diffusers, ftfy, omegaconf, plyfile, pyhocon, sageattention, skimage, torch, torchaudio, torchvision, trimesh; \
 assert sys.version_info >= (3, 12), f'Python >=3.12 required, got {sys.version}'; \
 assert torch.__version__ == '2.10.0+cu128', f'Unexpected torch: {torch.__version__}'; \
 assert torchvision.__version__ == '0.25.0+cu128', f'Unexpected torchvision: {torchvision.__version__}'; \
 assert torchaudio.__version__ == '2.10.0+cu128', f'Unexpected torchaudio: {torchaudio.__version__}'; \
 assert torch.version.cuda == '12.8', f'Unexpected CUDA: {torch.version.cuda}'; \
+assert version('comfyui-manager') == '4.6', 'Unexpected ComfyUI Manager'; \
+assert version('comfyui-frontend-package') == '1.61.13', 'Unexpected ComfyUI Frontend'; \
+assert version('comfy-aimdo') == '0.6.2', 'Unexpected Comfy AIMDO'; \
+assert version('comfy-kitchen') == '0.2.43', 'Unexpected Comfy Kitchen'; \
 print('Verified runtime:', sys.version.split()[0], torch.__version__, torchvision.__version__, torchaudio.__version__, 'aiohttp', aiohttp.__version__)"
 
 WORKDIR ${ROOT}

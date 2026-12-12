@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,6 +31,32 @@ def _load_script(name: str, rel_path: str) -> ModuleType:
 
 release_verify = _load_script("release_verify", "scripts/release_verify.py")
 smoke = _load_script("verify_image_smoke", "scripts/verify_image_smoke.py")
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_candidate_mask_qualification_follows_current_image_pins(monkeypatch, qualify) -> None:
+    calls = []
+
+    def candidate_probe(command, *, timeout):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="{}")
+
+    monkeypatch.setattr(smoke, "verify_static_runtime", lambda *args, **kwargs: {})
+    monkeypatch.setattr(smoke, "verify_cpu_http_startup", lambda *args: {})
+    monkeypatch.setattr(smoke, "verify_gallery_packaging", lambda *args: {})
+    monkeypatch.setattr(smoke, "_run", candidate_probe)
+    args = ["local-validate-comfyui:candidate"]
+    if qualify:
+        args.append("--qualify-protected-mask")
+    result = CliRunner().invoke(smoke.app, args)
+    assert result.exit_code == 0, result.output
+    if qualify:
+        assert calls[0][4:] == [
+            "--candidate-image", "local-validate-comfyui:candidate", "--expected-core", smoke.EXPECTED_COMFYUI_VERSION,
+            "--expected-manager", smoke.EXPECTED_MANAGER_VERSION,
+        ]
+    else:
+        assert calls == []
 
 
 def test_parse_semver_tag_accepts_strict_v_xyz_and_rejects_others() -> None:
@@ -304,11 +331,12 @@ def test_wan_registry_fixture_requires_exact_archive(
 @pytest.mark.parametrize(
     ("version", "features", "legacy_status", "failure"),
     [
-        ("V4.5", {"supports_csrf_post": True}, 404, None),
+        ("V4.6", {"supports_csrf_post": True}, 404, None),
+        ("V4.5", {"supports_csrf_post": True}, 404, "Expected Manager"),
         ("V3.39.2", {"supports_csrf_post": True}, 404, "Expected Manager"),
-        ("V4.5", {}, 404, "Missing or malformed Manager frontend capability"),
-        ("V4.5", {"supports_csrf_post": False}, 404, "supports_csrf_post is disabled"),
-        ("V4.5", {"supports_csrf_post": True}, 200, "Mounted legacy Manager fixture must be skipped"),
+        ("V4.6", {}, 404, "Missing or malformed Manager frontend capability"),
+        ("V4.6", {"supports_csrf_post": False}, 404, "supports_csrf_post is disabled"),
+        ("V4.6", {"supports_csrf_post": True}, 200, "Mounted legacy Manager fixture must be skipped"),
     ],
 )
 def test_manager_api_requires_v4_ui_and_suppresses_mounted_legacy(
@@ -327,7 +355,7 @@ def test_manager_api_requires_v4_ui_and_suppresses_mounted_legacy(
             with pytest.raises(RuntimeError, match=failure):
                 smoke.verify_manager_api(client, "http://example.test")
         else:
-            assert smoke.verify_manager_api(client, "http://example.test") == "V4.5"
+            assert smoke.verify_manager_api(client, "http://example.test") == "V4.6"
 
 
 @pytest.mark.parametrize(

@@ -117,3 +117,14 @@ terminal outcomes. Success also requires verified absence of the full
 container ID and ownership label after cleanup. An unconfirmed create
 remains a failure and is never retried. The usual image build checks,
 CUDA check and full workflow check remain separate.
+
+Each pull-request image matrix entry also runs that predicate fixture
+against its locally built candidate. The ordinary image smoke supplies its
+expected Core and Manager versions. The fixture checks the image labels
+for the checkout revision, PR head and matrix Dockerfile, then starts the
+exact local image ID. The receipt keeps those three identities distinct,
+reports the measured Docker storage root and its 20 GiB floor, and checks
+the actual versions together with the mask outcomes. Its container has no
+network and enables no registry pull. When Core or Manager changes,
+the new versions are qualified here. The standalone hosted base check
+continues to use the historical v1.6.0 digest and its original versions.

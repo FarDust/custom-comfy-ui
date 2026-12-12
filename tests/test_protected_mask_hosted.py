@@ -169,6 +169,81 @@ def test_loaded_image_requires_revision_and_platform(hosted, monkeypatch):
         hosted["check_loaded_image"](reference)
 
 
+def test_candidate_uses_loaded_image_and_exact_checkout_without_registry_or_token(hosted, monkeypatch):
+    revision = "a" * 40
+    pr_head = "c" * 40
+    dockerfile = "images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile"
+    config = "sha256:" + "b" * 64
+    local_tag = "local-validate-comfyui-cuda12.8-cudnn9-runtime:candidate"
+    labels = {
+        "org.opencontainers.image.revision": revision,
+        "io.fardust.comfyui.pr-head": pr_head,
+        "io.fardust.comfyui.pr-dockerfile": dockerfile,
+    }
+    calls = []
+    image = {
+        "Id": config, "Os": "linux", "Architecture": "amd64", "Size": 42,
+        "Config": {"Labels": labels},
+    }
+
+    def fake_docker(*args):
+        calls.append(args)
+        assert args == ("image", "inspect", local_tag)
+        return json.dumps([image])
+
+    def unexpected(*args):
+        pytest.fail("Candidate path must not use release credentials or import a registry image")
+
+    def fixture(image_id, core, manager):
+        assert (image_id, core, manager) == (config, "0.48.0", "V4.6")
+        receipt = queue_document()
+        receipt.update(comfy_version=core, manager_version=manager)
+        return hosted["verify_queue_receipt"](json.dumps(receipt), core, manager)
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", revision)
+    monkeypatch.setenv("COMFYUI_PR_HEAD", pr_head)
+    monkeypatch.setenv("COMFYUI_PR_DOCKERFILE", dockerfile)
+    monkeypatch.setitem(hosted, "docker", fake_docker)
+    monkeypatch.setitem(hosted, "docker_storage", lambda: Path("/synthetic"))
+    monkeypatch.setitem(hosted, "require_storage", lambda *args: 32 * hosted["GIB"])
+    monkeypatch.setitem(hosted, "require_host_memory", lambda: None)
+    monkeypatch.setitem(hosted, "pull_image", unexpected)
+    monkeypatch.setitem(hosted, "metadata_token", unexpected)
+    monkeypatch.setitem(hosted, "run_fixture", fixture)
+    result = hosted["qualify_candidate"](local_tag, "0.48.0", "V4.6")
+    assert result["config_digest"] == config
+    assert result["candidate_checkout_revision"] == revision
+    assert result["candidate_pr_head"] == pr_head
+    assert result["candidate_dockerfile"] == dockerfile
+    assert result["docker_root_dir"] == str(Path("/synthetic"))
+    assert result["docker_free_bytes"] == 32 * hosted["GIB"]
+    assert result["docker_minimum_free_bytes"] == 20 * hosted["GIB"]
+    assert result["manager_version"] == "V4.6"
+    assert calls == [("image", "inspect", local_tag)]
+
+    for label in labels:
+        before = labels[label]
+        labels[label] = "d" * 40
+        with pytest.raises(RuntimeError, match="matrix provenance is wrong"):
+            hosted["qualify_candidate"](local_tag, "0.48.0", "V4.6")
+        labels[label] = before
+
+    monkeypatch.setenv("COMFYUI_PR_DOCKERFILE", "images/Dockerfile")
+    with pytest.raises(RuntimeError, match="local image tag for the selected pull-request Dockerfile"):
+        hosted["qualify_candidate"](local_tag, "0.48.0", "V4.6")
+
+
+def test_candidate_and_released_receipts_cannot_satisfy_each_other(hosted):
+    released = queue_document()
+    candidate = dict(released, comfy_version="0.48.0", manager_version="V4.6")
+    assert hosted["verify_queue_receipt"](json.dumps(released)).manager_version == "V4.5"
+    assert hosted["verify_queue_receipt"](json.dumps(candidate), "0.48.0", "V4.6").manager_version == "V4.6"
+    for record, expected in ((released, ("0.48.0", "V4.6")), (candidate, ("0.47.0", "V4.5"))):
+        with pytest.raises(RuntimeError, match="expected ComfyUI and Manager versions"):
+            hosted["verify_queue_receipt"](json.dumps(record), *expected)
+
+
 @pytest.mark.parametrize("with_ack", [True, False])
 def test_cleanup_recovers_only_exact_owned_container(hosted, monkeypatch, with_ack):
     container = "a" * 64
@@ -300,6 +375,9 @@ def test_queue_probe_reads_manager_version_and_csrf(monkeypatch):
     monkeypatch.setitem(probe, "request", features)
     assert probe["verify_manager"]() == "V4.5"
     assert accesses == ["/api/v2/manager/version", "/api/features"]
+    with pytest.raises(RuntimeError, match="expected V4.6"):
+        probe["verify_manager"]("V4.6")
+    assert accesses[-1:] == ["/api/v2/manager/version"]
     monkeypatch.setitem(probe, "request", lambda _: {"extension": {"manager": {"supports_csrf_post": 1}}})
     with pytest.raises(RuntimeError, match="true CSRF POST"):
         probe["verify_manager"]()

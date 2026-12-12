@@ -1,6 +1,6 @@
 --- a/server.py
 +++ b/server.py
-@@ -220,17 +220,20 @@
+@@ -221,17 +221,20 @@
              host_domain_parsed = urllib.parse.urlsplit('//' + host_domain)
 
              #limit the check to when the host domain is localhost, this makes it slightly less safe but should still prevent the exploit

@@ -31,7 +31,7 @@ import uuid
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 from zipfile import BadZipFile, ZipFile
 
 import httpx
@@ -40,9 +40,9 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from rich.console import Console
 
-EXPECTED_COMFYUI_COMMIT: Final = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
-EXPECTED_COMFYUI_VERSION: Final = "0.47.0"
-EXPECTED_MANAGER_VERSION: Final = "V4.5"
+EXPECTED_COMFYUI_COMMIT: Final = "96489a738aa2b10cf8505d63348543d5d9e0595a"
+EXPECTED_COMFYUI_VERSION: Final = "0.48.0"
+EXPECTED_MANAGER_VERSION: Final = "V4.6"
 LEGACY_MANAGER_PING_PATH: Final = "/smoke_legacy_manager/ping"
 WAN_REGISTRY_VERSION: Final = "1.4.7"
 WAN_ARCHIVE_SHA256: Final = "50ccbf1d3cc63367c65193603b66b42d8ea74496834a2f9d8fdbbd333ef27fa6"
@@ -511,7 +511,10 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
 
 
 @app.command()
-def main(image: str = typer.Argument(..., help="Local Docker image tag to verify")) -> None:
+def main(
+    image: str = typer.Argument(..., help="Local Docker image tag to verify"),
+    qualify_protected_mask: Annotated[bool, typer.Option("--qualify-protected-mask")] = False,
+) -> None:
     cfg = SmokeSettings()
     console.print(f"[bold]Verifying static runtime contract for[/bold] {image}")
     static_info = verify_static_runtime(image, timeout=cfg.command_timeout_s)
@@ -523,7 +526,15 @@ def main(image: str = typer.Argument(..., help="Local Docker image tag to verify
     console.print("[green]CPU HTTP startup and custom_nodes route verified.[/green]")
     gallery_info = verify_gallery_packaging(image, cfg.command_timeout_s)
     console.print("[green]Opt-in gallery extension and authenticated route boundary verified.[/green]")
-    print(json.dumps({"image": image, "static": static_info, "http": http_info, "gallery": gallery_info}, indent=2))
+    result = {"image": image, "static": static_info, "http": http_info, "gallery": gallery_info}
+    if qualify_protected_mask:
+        probe = Path(__file__).with_name("verify_protected_mask_hosted.py")
+        qualification = _run([
+            "uv", "run", "--script", str(probe), "--candidate-image", image,
+            "--expected-core", EXPECTED_COMFYUI_VERSION, "--expected-manager", EXPECTED_MANAGER_VERSION,
+        ], timeout=240)
+        result["protected_mask"] = json.loads(qualification.stdout)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

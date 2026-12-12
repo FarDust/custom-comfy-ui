@@ -53,10 +53,10 @@ def verify_schema() -> str:
     return schema["python_module"]
 
 
-def verify_manager() -> str:
+def verify_manager(expected_version: str = "V4.5") -> str:
     version = request_bytes("/api/v2/manager/version").decode("utf-8").strip()
-    if version != "V4.5":
-        raise RuntimeError("Disposable Manager did not expose the pinned V4.5 API")
+    if version != expected_version:
+        raise RuntimeError(f"Disposable Manager did not expose the expected {expected_version} API")
     csrf = request("/api/features")["extension"]["manager"]["supports_csrf_post"]
     if csrf is not True:
         raise RuntimeError("Disposable Manager did not expose a true CSRF POST capability")
@@ -121,7 +121,9 @@ def main() -> None:
     if stats["devices"][0]["type"] != device:
         raise RuntimeError("ComfyUI did not start on the requested device")
     system = stats["system"]
-    if system["comfyui_version"] != "0.47.0" or system["pytorch_version"] != "2.10.0+cu128":
+    expected_core = os.environ.get("COMFYUI_PROTECTED_MASK_CORE", "0.47.0")
+    expected_manager = os.environ.get("COMFYUI_PROTECTED_MASK_MANAGER", "V4.5")
+    if system["comfyui_version"] != expected_core or system["pytorch_version"] != "2.10.0+cu128":
         raise RuntimeError("Native loader uses an unexpected ComfyUI or PyTorch version")
     flags = set(system["argv"])
     if "--enable-manager" not in flags or "--disable-all-custom-nodes" not in flags:
@@ -132,7 +134,7 @@ def main() -> None:
     if queue["queue_running"] or queue["queue_pending"]:
         raise RuntimeError("Disposable queue is not empty")
     loader_module = verify_schema()
-    manager_version = verify_manager()
+    manager_version = verify_manager(expected_manager)
     cases = [run_case("empty", False), run_case("pixel", True), run_case("fractional", None)]
     queue = request("/queue")
     if queue["queue_running"] or queue["queue_pending"]:

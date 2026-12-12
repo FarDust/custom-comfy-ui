@@ -40,8 +40,8 @@ Three operational requirements drove this upgrade:
 3. **Digest-pin `uv` (`ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1`)**
    and install Python dependencies using `--break-system-packages` for Ubuntu
    24.04 PEP 668 compatibility.
-4. **Pin ComfyUI `v0.47.0` exact commit**
-   `4ff9e8438fef74e5953a852e9ce22b738f0c837a` and verify `git rev-parse HEAD`
+4. **Pin ComfyUI `v0.48.0` exact commit**
+   `96489a738aa2b10cf8505d63348543d5d9e0595a` and verify `git rev-parse HEAD`
    during the image build.
 5. **Constrain the CUDA 12.8 wheel family** via `config/constraints-cu128.txt`
    (`torch==2.10.0+cu128`, `torchvision==0.25.0+cu128`,
@@ -88,10 +88,10 @@ Three operational requirements drove this upgrade:
      files in place. Verify the task route, frontend extension and completion
      of a representative model download after startup. Preserve the previous
      source and image digest for rollback.
-   - Resolve the [Manager requirements pinned by ComfyUI v0.47.0](https://github.com/Comfy-Org/ComfyUI/blob/4ff9e8438fef74e5953a852e9ce22b738f0c837a/manager_requirements.txt)
+   - Resolve the [Manager requirements pinned by ComfyUI v0.48.0](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/manager_requirements.txt)
      with both image variants' runtime requirements and CUDA constraints.
-     Manager 4.5 exposes the current frontend API with its default launch mode.
-     Its [custom-node policy](https://github.com/Comfy-Org/ComfyUI-Manager/blob/0f33b215886f3cbb6a9aea8f812709392d35e80d/comfyui_manager/__init__.py)
+     Manager 4.6 exposes the current frontend API with its default launch mode.
+     Its [custom-node policy](https://github.com/Comfy-Org/ComfyUI-Manager/blob/4f43344425839148ad345f73f10f827b1f308246/comfyui_manager/__init__.py)
      skips the mounted legacy `comfyui-manager` directory before import when
      the core Manager is enabled. The legacy directory remains available to
      the previous digest for rollback. Both Manager versions resolve settings
@@ -190,7 +190,7 @@ Three operational requirements drove this upgrade:
 ## Consequences
 
 - Both Dockerfiles produce Python 3.12 + PyTorch 2.10.0+cu128 + ComfyUI
-  `v0.47.0` images with build-time and CPU HTTP runtime checks. The
+  `v0.48.0` images with build-time and CPU HTTP runtime checks. The
   Python, CUDA and entrypoint contracts carry forward from `v0.11.1`.
 - Pull requests (including Dependabot and forks) validate both Dockerfiles
   without OIDC permissions or GCP credentials.
@@ -203,7 +203,7 @@ Three operational requirements drove this upgrade:
 - GPU inference and real model execution remain outside CI and must be verified
   separately during controlled service rollout.
 
-The native model upgrade uses the [published immutable v0.47.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.47.0).
+The original native model upgrade used the [published v0.47.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.47.0).
 Depth Anything 3 arrived in [v0.25.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.25.0),
 Qwen Image 2.1 in [v0.37.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.37.0),
 and Qwen's RGBA and Fun ControlNet support in [v0.38.0](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.38.0).
@@ -219,6 +219,12 @@ in a volume mounted at `/stable-diffusion/models`. Put DA3 in `geometry_estimati
 and Qwen in `diffusion_models/`, `text_encoders/`, `vae/`, and optionally `model_patches/`.
 The image declares node support while leaving weight choice, licensing, storage,
 and GPU admission to the consuming installation.
+
+## Core 0.48.0 qualification
+
+Both variants use the [upstream v0.48.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.48.0), which also pins Manager 4.6, Frontend 1.61.13, Comfy AIMDO 0.6.2, and Comfy Kitchen 0.2.43. The PyPI releases publish Linux x86-64 wheels usable on Python 3.12 for both native packages. Core does not request the optional CUDA 13 cuBLAS extra. The image checks installed versions after resolution and retains the existing PyTorch CUDA 12.8 pins. Manager 4.6 includes fixes to keep installed Torch builds when managing node packs. The build still uses the paired upstream requirement, with no install or update hook added.
+
+Rebase and verify both upstream-source patches against the new commit. Validate both image variants with the existing signed-source smoke path, including the Manager 4.6 API, CSRF support, exclusion of the legacy manager, native schemas, mounted addon probes and gallery default-off behavior. Qualify persisted profiles and the App Mode workflow on the resulting digest separately. Keep the signed 1.6.0 image as the rollback point until candidate checks pass.
 
 ## Verification
 
