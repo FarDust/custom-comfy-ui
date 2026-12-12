@@ -101,7 +101,9 @@ except where the separate workflow gate requires its already pinned assets.
 The [hosted CPU job](../../.github/workflows/protected-mask-cpu.yml) discovers
 the public image reference in the v1.6.0 release metadata. It checks the signed
 annotated source tag and independently verifies the immutable image manifest,
-configuration, platform and source revision. Only a cold runner
+configuration, platform and source revision. The ephemeral GitHub
+`contents: read` token goes through standard input to the fixed GitHub
+metadata requests. Registry import and Docker receive no token. Only a cold runner
 imports the pinned image, with 45 GiB available before import and a 20 GiB
 floor during and after import. The runner also requires 5 GiB available
 memory before creating the 4 GiB fixture. Each hosted runner must show

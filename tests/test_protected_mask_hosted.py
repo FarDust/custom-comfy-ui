@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import runpy
 import subprocess
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import HTTPError
 from uuid import UUID
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
+TEST_TOKEN = SecretStr("synthetic-metadata-token")
 
 
 @pytest.fixture
@@ -39,8 +43,16 @@ def release_documents(hosted):
 
 def test_source_is_resolved_from_pinned_signed_release(hosted, monkeypatch):
     image, docs = release_documents(hosted)
-    monkeypatch.setitem(hosted, "public_json", lambda path: json.dumps(docs[path]).encode())
-    assert hosted["resolve_release_image"]() == image
+    seen = []
+
+    def metadata(path, token):
+        assert token is TEST_TOKEN
+        seen.append(path)
+        return json.dumps(docs[path]).encode()
+
+    monkeypatch.setitem(hosted, "public_json", metadata)
+    assert hosted["resolve_release_image"](TEST_TOKEN) == image
+    assert seen == [hosted["REF_PATH"], hosted["TAG_PATH"], hosted["RELEASE_PATH"]]
 
 
 @pytest.mark.parametrize("change", ["moved-tag", "bad-signature", "ambiguous-image", "mutable-tag"])
@@ -54,9 +66,81 @@ def test_untrusted_or_ambiguous_release_ref_fails(hosted, monkeypatch, change):
         docs[f"releases/{hosted['RELEASE_ID']}"]["body"] += f"docker pull {image}\n"
     else:
         docs[f"releases/{hosted['RELEASE_ID']}"]["body"] = f"docker pull {image.split('@')[0]}:latest"
-    monkeypatch.setitem(hosted, "public_json", lambda path: json.dumps(docs[path]).encode())
+    monkeypatch.setitem(hosted, "public_json", lambda path, token: json.dumps(docs[path]).encode())
     with pytest.raises((RuntimeError, ValidationError)):
-        hosted["resolve_release_image"]()
+        hosted["resolve_release_image"](TEST_TOKEN)
+
+
+@pytest.mark.parametrize("status", [302, 401, 403])
+def test_metadata_stays_on_pinned_github_get_and_sanitizes_refusals(hosted, monkeypatch, status):
+    sent = []
+
+    def build_fake_opener(proxy, redirect):
+        assert proxy.proxies == {}
+        assert redirect.redirect_request(None, None, 302, "", None, "https://other.invalid/") is None
+
+        def get(request, *, timeout):
+            sent.append(request.full_url)
+            assert request.get_method() == "GET"
+            assert request.get_header("Authorization") == f"Bearer {TEST_TOKEN.get_secret_value()}"
+            assert timeout == 10
+            raise HTTPError(request.full_url, status, "upstream response contains synthetic-metadata-token", {},
+                            BytesIO(b"synthetic-metadata-token"))
+
+        return SimpleNamespace(open=get)
+
+    monkeypatch.setitem(hosted, "build_opener", build_fake_opener)
+    with pytest.raises(RuntimeError, match=rf"HTTP {status}") as error:
+        hosted["public_json"](hosted["REF_PATH"], TEST_TOKEN)
+    assert sent == [f"{hosted['GITHUB_API']}/{hosted['REF_PATH']}"]
+    assert TEST_TOKEN.get_secret_value() not in str(error.value)
+    assert error.value.__suppress_context__
+
+
+def test_metadata_request_outside_allowlist_never_opens_connection(hosted, monkeypatch):
+    def never_open(*args):
+        pytest.fail("A non-allowlisted metadata path initiated a request")
+
+    monkeypatch.setitem(hosted, "build_opener", never_open)
+    with pytest.raises(RuntimeError, match="outside the pinned allowlist"):
+        hosted["public_json"]("https://other.invalid", TEST_TOKEN)
+
+
+def test_metadata_token_is_read_from_input_without_export_to_children(hosted, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(hosted["sys"], "stdin", SimpleNamespace(buffer=BytesIO(TEST_TOKEN.get_secret_value().encode())))
+    assert hosted["metadata_token"]() == TEST_TOKEN
+    assert "GITHUB_TOKEN" not in hosted["os"].environ
+
+    monkeypatch.setenv("GITHUB_TOKEN", TEST_TOKEN.get_secret_value())
+    with pytest.raises(RuntimeError, match="standard input only"):
+        hosted["metadata_token"]()
+
+
+@pytest.mark.parametrize("value", [b"", b"bad\r\nheader", b"x" * (16 * 1024 + 1)])
+def test_empty_malformed_or_oversized_metadata_token_fails_closed(hosted, monkeypatch, value):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(hosted["sys"], "stdin", SimpleNamespace(buffer=BytesIO(value)))
+    with pytest.raises(RuntimeError, match="missing or malformed"):
+        hosted["metadata_token"]()
+
+
+def test_metadata_failure_precedes_any_docker_work(hosted, monkeypatch):
+    empty_config = SimpleNamespace(is_symlink=lambda: False, iterdir=lambda: iter(()))
+    monkeypatch.setitem(hosted, "HostedSettings", lambda: SimpleNamespace(docker_config=empty_config))
+    monkeypatch.setitem(hosted, "metadata_token", lambda: TEST_TOKEN)
+
+    def metadata_refused(token):
+        assert token is TEST_TOKEN
+        raise RuntimeError("GitHub release metadata access was refused (HTTP 403)")
+
+    def never_docker(*args):
+        pytest.fail("Docker was reached after metadata admission failed")
+
+    monkeypatch.setitem(hosted, "resolve_release_image", metadata_refused)
+    monkeypatch.setitem(hosted, "docker", never_docker)
+    with pytest.raises(RuntimeError, match="metadata access was refused"):
+        hosted["main"]()
 
 
 def test_storage_refusal_precedes_image_import(hosted, monkeypatch):

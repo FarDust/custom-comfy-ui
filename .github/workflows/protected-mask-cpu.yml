@@ -33,10 +33,17 @@ jobs:
           version: '0.12.5'
           python-version: '3.12'
           enable-cache: false
-      - name: Verify the mounted predicate on the pinned base image
+      - name: Prepare the isolated verifier
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/protected-mask-docker
         run: |
           set -euo pipefail
           mkdir -m 700 "$DOCKER_CONFIG"
-          uv run --script scripts/verify_protected_mask_hosted.py
+          uv run --script scripts/verify_protected_mask_hosted.py --help
+      - name: Verify the mounted predicate on the pinned base image
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/protected-mask-docker
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GITHUB_TOKEN" | env -u GITHUB_TOKEN uv run --offline --script scripts/verify_protected_mask_hosted.py

@@ -7,20 +7,23 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
 
 import typer
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, SecretStr, StrictBool
 from pydantic_settings import BaseSettings
 from rich.console import Console
 
@@ -34,6 +37,10 @@ REVISION = "1a6242adb58fac6ab93b67ca1c3a4d81fc4c58e7"
 DIGEST = "sha256:f125d597c7b21bdcc10180a141ded80b03b0d25f842b2255a2aa087f1cd794eb"
 CONFIG = "sha256:c1e57f781c55393a5284ad363b4647cf2af5fb8f8a9cbcc56ec8938ad8596263"
 RELEASE_ID = 470561603
+REF_PATH = f"git/ref/tags/{TAG}"
+TAG_PATH = f"git/tags/{TAG_OBJECT}"
+RELEASE_PATH = f"releases/{RELEASE_ID}"
+METADATA_PATHS = frozenset((REF_PATH, TAG_PATH, RELEASE_PATH))
 REF_PATTERN = re.compile(
     rf"docker pull (?P<reference>[a-z0-9-]+-docker\.pkg\.dev/"
     rf"[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*/comfyui-cuda12\.8-cudnn9-runtime@{DIGEST})"
@@ -127,25 +134,49 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def public_json(path: str) -> bytes:
+def metadata_token() -> SecretStr:
+    if "GITHUB_TOKEN" in os.environ:
+        raise RuntimeError("GitHub metadata token must arrive on standard input only")
+    raw = sys.stdin.buffer.read(16 * 1024 + 1)
+    if not raw or len(raw) > 16 * 1024 or not re.fullmatch(rb"[!-~]+", raw):
+        raise RuntimeError("Hosted GitHub metadata token is missing or malformed")
+    return SecretStr(raw.decode("ascii"))
+
+
+def public_json(path: str, token: SecretStr) -> bytes:
+    if path not in METADATA_PATHS:
+        raise RuntimeError("GitHub metadata path is outside the pinned allowlist")
     opener = build_opener(ProxyHandler({}), NoRedirect())
     url = f"{GITHUB_API}/{path}"
-    request = Request(url, headers={"Accept": "application/vnd.github+json"})
-    with opener.open(request, timeout=10) as response:
-        data = response.read(128 * 1024 + 1)
+    request = Request(
+        url, method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token.get_secret_value()}",
+        },
+    )
+    try:
+        with opener.open(request, timeout=10) as response:
+            data = response.read(128 * 1024 + 1)
+    except HTTPError as error:
+        if error.code in (401, 403):
+            raise RuntimeError(f"GitHub release metadata access was refused (HTTP {error.code})") from None
+        if 300 <= error.code < 400:
+            raise RuntimeError(f"GitHub release metadata redirected (HTTP {error.code})") from None
+        raise RuntimeError(f"GitHub release metadata request failed (HTTP {error.code})") from None
     if len(data) > 128 * 1024:
         raise RuntimeError("Public release metadata exceeded its size bound")
     return data
 
 
-def resolve_release_image() -> str:
-    reference = TagReference.model_validate_json(public_json(f"git/ref/tags/{TAG}"))
+def resolve_release_image(token: SecretStr) -> str:
+    reference = TagReference.model_validate_json(public_json(REF_PATH, token))
     if (reference.object.type, reference.object.sha) != ("tag", TAG_OBJECT):
         raise RuntimeError("Public release tag no longer resolves to its pinned signed object")
-    signed = SignedTag.model_validate_json(public_json(f"git/tags/{TAG_OBJECT}"))
+    signed = SignedTag.model_validate_json(public_json(TAG_PATH, token))
     if (signed.tag, signed.object.type, signed.object.sha) != (TAG, "commit", REVISION):
         raise RuntimeError("Signed release source revision does not match the pinned base")
-    release = PublishedRelease.model_validate_json(public_json(f"releases/{RELEASE_ID}"))
+    release = PublishedRelease.model_validate_json(public_json(RELEASE_PATH, token))
     if (release.id, release.tag_name) != (RELEASE_ID, TAG):
         raise RuntimeError("Public release identity does not match the pinned base")
     matches = [
@@ -335,13 +366,13 @@ def main() -> None:
     settings = HostedSettings()
     if settings.docker_config.is_symlink() or any(settings.docker_config.iterdir()):
         raise RuntimeError("Hosted Docker configuration must be a fresh directory")
+    reference = resolve_release_image(metadata_token())
     configured_root = Path(docker("info", "--format", "{{.DockerRootDir}}"))
     if not configured_root.is_absolute():
         raise RuntimeError("Docker storage root was not an absolute path")
     root = configured_root.resolve(strict=True)
     if not root.is_dir():
         raise RuntimeError("Docker storage root unavailable")
-    reference = resolve_release_image()
     image_bytes = check_loaded_image(reference)
     if image_bytes is None:
         pull_image(reference, root)
