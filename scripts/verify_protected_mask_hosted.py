@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
@@ -51,6 +51,12 @@ PROXY_VARIABLES = (
 )
 OWNER = "org.fardust.comfy.protected-mask-qualification"
 CONTAINER_ID = re.compile(r"[a-f0-9]{64}")
+CANDIDATE_TAGS = {
+    "images/Dockerfile": "local-validate-comfyui:candidate",
+    "images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile": "local-validate-comfyui-cuda12.8-cudnn9-runtime:candidate",
+}
+HOSTED_BASE_CORE = "0.47.0"
+HOSTED_BASE_MANAGER = "V4.5"
 diagnostics = Console(stderr=True)
 app = typer.Typer(pretty_exceptions_enable=False)
 
@@ -105,9 +111,9 @@ class CpuQueue(BaseModel):
     device: Literal["cpu"]
     mounted_node: Literal["FarDustProtectedMaskHasPixels"]
     loader_module: Literal["custom_nodes.fardust_protected_mask"]
-    comfy_version: Literal["0.47.0"]
+    comfy_version: str
     torch_version: Literal["2.10.0+cu128"]
-    manager_version: Literal["V4.5"]
+    manager_version: str
     manager_csrf_post: StrictBool
     cases: tuple[QueueCase, QueueCase, QueueCase]
 
@@ -193,10 +199,11 @@ def docker(*args: str, timeout: int = 20) -> str:
     return output.stdout.strip()
 
 
-def require_storage(root: Path, floor_gib: int) -> None:
+def require_storage(root: Path, floor_gib: int) -> int:
     free = shutil.disk_usage(root).free
     if free < floor_gib * GIB:
-        raise RuntimeError(f"Docker storage has {free / GIB:.2f} GiB free; need {floor_gib} GiB")
+        raise RuntimeError(f"Docker storage at {root} has {free / GIB:.2f} GiB free; need {floor_gib} GiB")
+    return free
 
 
 def require_host_memory() -> None:
@@ -244,9 +251,32 @@ def check_loaded_image(reference: str) -> int | None:
         or image["Config"]["Labels"]["org.opencontainers.image.revision"] != REVISION
     ):
         raise RuntimeError("Loaded base image identity, platform or revision is wrong")
+    return logical_image_size(image)
+
+
+def logical_image_size(image: dict) -> int:
     if type(image["Size"]) is not int or image["Size"] <= 0:
         raise RuntimeError("Docker did not provide a valid logical image size")
     return image["Size"]
+
+
+def check_candidate_image(reference: str, revision: str, pr_head: str, dockerfile: str) -> tuple[str, int]:
+    if CANDIDATE_TAGS.get(dockerfile) != reference:
+        raise RuntimeError("Expected the local image tag for the selected pull-request Dockerfile")
+    if not re.fullmatch(r"[a-f0-9]{40}", revision) or not re.fullmatch(r"[a-f0-9]{40}", pr_head):
+        raise RuntimeError("Expected the exact checkout revision and pull-request head")
+    [image] = json.loads(docker("image", "inspect", reference))
+    image_id = image["Id"]
+    labels = image["Config"]["Labels"]
+    if (
+        not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id)
+        or (image["Os"], image["Architecture"]) != ("linux", "amd64")
+        or labels["org.opencontainers.image.revision"] != revision
+        or labels["io.fardust.comfyui.pr-head"] != pr_head
+        or labels["io.fardust.comfyui.pr-dockerfile"] != dockerfile
+    ):
+        raise RuntimeError("Loaded candidate image identity, platform or pull-request matrix provenance is wrong")
+    return image_id, logical_image_size(image)
 
 
 def inspect_scoped_container(identifier: str, scope: ContainerScope) -> str | None:
@@ -309,8 +339,12 @@ def owned_container():
             cleanup_container(scope)
 
 
-def verify_queue_receipt(raw: str) -> CpuQueue:
+def verify_queue_receipt(
+    raw: str, expected_core: str = HOSTED_BASE_CORE, expected_manager: str = HOSTED_BASE_MANAGER,
+) -> CpuQueue:
     receipt = CpuQueue.model_validate_json(raw)
+    if (receipt.comfy_version, receipt.manager_version) != (expected_core, expected_manager):
+        raise RuntimeError("Native CPU receipt did not verify the expected ComfyUI and Manager versions")
     if not receipt.manager_csrf_post:
         raise RuntimeError("Native CPU receipt did not verify Manager CSRF POST")
     if len({case.prompt_id for case in receipt.cases}) != 3:
@@ -326,7 +360,7 @@ def verify_queue_receipt(raw: str) -> CpuQueue:
     return receipt
 
 
-def run_fixture(reference: str) -> CpuQueue:
+def run_fixture(image_id: str, expected_core: str, expected_manager: str) -> CpuQueue:
     with tempfile.TemporaryDirectory(prefix="protected-mask-cpu-") as temporary, owned_container() as scope:
         data = Path(temporary) / "data"
         node = data / "config/comfy/custom_nodes/fardust_protected_mask"
@@ -341,38 +375,42 @@ def run_fixture(reference: str) -> CpuQueue:
             "--cpus", "1", "--pids-limit", "256", "--env", "NVIDIA_VISIBLE_DEVICES=void",
             "--env", "CUDA_VISIBLE_DEVICES=", "--env", "PYTHONDONTWRITEBYTECODE=1",
             "--env", "COMFYUI_PROTECTED_MASK_TEST_DEVICE=cpu", *proxy_options,
+            "--env", f"COMFYUI_PROTECTED_MASK_CORE={expected_core}",
+            "--env", f"COMFYUI_PROTECTED_MASK_MANAGER={expected_manager}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
             "--tmpfs", "/stable-diffusion/user:rw,nosuid,nodev,size=32m",
             "--mount", f"type=bind,src={data},dst=/data,readonly",
             "--mount", f"type=bind,src={probe},dst=/verify-mask-queue.py,readonly",
-            reference, "--cpu", "--disable-metadata", "--input-directory", "/tmp/comfy-input",
+            image_id, "--cpu", "--disable-metadata", "--input-directory", "/tmp/comfy-input",
             "--output-directory", "/tmp/comfy-output", "--temp-directory", "/tmp/comfy-temp",
             "--disable-all-custom-nodes", "--whitelist-custom-nodes", "fardust_protected_mask",
         )
         scope.record_creation(container)
         isolation = docker("inspect", "--format", "{{.Image}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}}", container)
-        if isolation != f"{CONFIG} none true":
+        if isolation != f"{image_id} none true":
             raise RuntimeError("Fixture container image or isolation was not verified")
         docker("container", "start", container)
         try:
-            return verify_queue_receipt(docker("exec", container, "python", "-I", "/verify-mask-queue.py", timeout=185))
+            raw = docker("exec", container, "python", "-I", "/verify-mask-queue.py", timeout=185)
+            return verify_queue_receipt(raw, expected_core, expected_manager)
         except subprocess.CalledProcessError as error:
             diagnostics.print((error.stderr or "").strip(), markup=False)
             raise RuntimeError("Native CPU predicate queue failed") from error
 
 
-@app.command()
-def main() -> None:
-    settings = HostedSettings()
-    if settings.docker_config.is_symlink() or any(settings.docker_config.iterdir()):
-        raise RuntimeError("Hosted Docker configuration must be a fresh directory")
-    reference = resolve_release_image(metadata_token())
+def docker_storage() -> Path:
     configured_root = Path(docker("info", "--format", "{{.DockerRootDir}}"))
     if not configured_root.is_absolute():
         raise RuntimeError("Docker storage root was not an absolute path")
     root = configured_root.resolve(strict=True)
     if not root.is_dir():
         raise RuntimeError("Docker storage root unavailable")
+    return root
+
+
+def qualify_released_base() -> dict:
+    reference = resolve_release_image(metadata_token())
+    root = docker_storage()
     image_bytes = check_loaded_image(reference)
     if image_bytes is None:
         pull_image(reference, root)
@@ -381,8 +419,49 @@ def main() -> None:
         raise RuntimeError("Pinned image is absent after the bounded import")
     require_storage(root, 20)
     require_host_memory()
-    result = run_fixture(reference).model_dump(mode="json")
+    result = run_fixture(CONFIG, HOSTED_BASE_CORE, HOSTED_BASE_MANAGER).model_dump(mode="json")
     result.update(image_digest=DIGEST, config_digest=CONFIG, logical_image_bytes=image_bytes)
+    return result
+
+
+def qualify_candidate(reference: str, expected_core: str, expected_manager: str) -> dict:
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+        raise RuntimeError("Loaded candidate qualification requires the ordinary pull-request matrix")
+    revision = os.environ["GITHUB_SHA"]
+    pr_head = os.environ["COMFYUI_PR_HEAD"]
+    dockerfile = os.environ["COMFYUI_PR_DOCKERFILE"]
+    image_id, image_bytes = check_candidate_image(reference, revision, pr_head, dockerfile)
+    root = docker_storage()
+    free_bytes = require_storage(root, 20)
+    require_host_memory()
+    result = run_fixture(image_id, expected_core, expected_manager).model_dump(mode="json")
+    result.update(
+        candidate_checkout_revision=revision, candidate_pr_head=pr_head, candidate_dockerfile=dockerfile,
+        config_digest=image_id, logical_image_bytes=image_bytes,
+        docker_root_dir=str(root), docker_free_bytes=free_bytes, docker_minimum_free_bytes=20 * GIB,
+    )
+    return result
+
+
+@app.command()
+def main(
+    candidate_image: Annotated[str | None, typer.Option()] = None,
+    expected_core: Annotated[str | None, typer.Option()] = None,
+    expected_manager: Annotated[str | None, typer.Option()] = None,
+) -> None:
+    settings = HostedSettings()
+    if settings.docker_config.is_symlink() or any(settings.docker_config.iterdir()):
+        raise RuntimeError("Hosted Docker configuration must be a fresh directory")
+    if candidate_image is None:
+        if expected_core is not None or expected_manager is not None:
+            raise RuntimeError("Explicit versions require a local candidate image")
+        result = qualify_released_base()
+    else:
+        if not expected_core or not re.fullmatch(r"\d+\.\d+\.\d+", expected_core):
+            raise RuntimeError("Expected a pinned candidate Core version")
+        if not expected_manager or not re.fullmatch(r"V\d+\.\d+(?:\.\d+)?", expected_manager):
+            raise RuntimeError("Expected a pinned candidate Manager version")
+        result = qualify_candidate(candidate_image, expected_core, expected_manager)
     typer.echo(json.dumps(result, sort_keys=True))
 
 

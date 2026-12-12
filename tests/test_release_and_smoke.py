@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,6 +31,32 @@ def _load_script(name: str, rel_path: str) -> ModuleType:
 
 release_verify = _load_script("release_verify", "scripts/release_verify.py")
 smoke = _load_script("verify_image_smoke", "scripts/verify_image_smoke.py")
+
+
+@pytest.mark.parametrize("qualify", [False, True])
+def test_candidate_mask_qualification_follows_current_image_pins(monkeypatch, qualify) -> None:
+    calls = []
+
+    def candidate_probe(command, *, timeout):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="{}")
+
+    monkeypatch.setattr(smoke, "verify_static_runtime", lambda *args, **kwargs: {})
+    monkeypatch.setattr(smoke, "verify_cpu_http_startup", lambda *args: {})
+    monkeypatch.setattr(smoke, "verify_gallery_packaging", lambda *args: {})
+    monkeypatch.setattr(smoke, "_run", candidate_probe)
+    args = ["local-validate-comfyui:candidate"]
+    if qualify:
+        args.append("--qualify-protected-mask")
+    result = CliRunner().invoke(smoke.app, args)
+    assert result.exit_code == 0, result.output
+    if qualify:
+        assert calls[0][4:] == [
+            "--candidate-image", "local-validate-comfyui:candidate", "--expected-core", smoke.EXPECTED_COMFYUI_VERSION,
+            "--expected-manager", smoke.EXPECTED_MANAGER_VERSION,
+        ]
+    else:
+        assert calls == []
 
 
 def test_parse_semver_tag_accepts_strict_v_xyz_and_rejects_others() -> None:

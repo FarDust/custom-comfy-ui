@@ -151,6 +151,10 @@ jobs:
         cache-from: type=gha,scope=${{ steps.image-name.outputs.name }}
         cache-to: type=gha,scope=${{ steps.image-name.outputs.name }},mode=max
         platforms: linux/amd64
+        labels: |
+          org.opencontainers.image.revision=${{ github.sha }}
+          io.fardust.comfyui.pr-head=${{ github.event.pull_request.head.sha }}
+          io.fardust.comfyui.pr-dockerfile=${{ matrix.dockerfile }}
 
     - name: Set up uv for candidate smoke verification
       uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -162,9 +166,13 @@ jobs:
       shell: bash
       env:
         LOCAL_TAG: ${{ steps.image-name.outputs.local_tag }}
+        DOCKER_CONFIG: ${{ runner.temp }}/candidate-smoke-docker
+        COMFYUI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        COMFYUI_PR_DOCKERFILE: ${{ matrix.dockerfile }}
       run: |
         set -euo pipefail
-        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG"
+        mkdir -m 700 "$DOCKER_CONFIG"
+        uv run --script scripts/verify_image_smoke.py "$LOCAL_TAG" --qualify-protected-mask
 
   determine-version:
     if: ${{ github.event_name != 'pull_request' }}

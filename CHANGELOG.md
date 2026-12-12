@@ -4,7 +4,7 @@
 
 ### Container fixes
 
-- Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin.
+- Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin. Run the protected-mask predicate against each locally built PR image.
 
 - Avoid redundant DNS lookups when the origin middleware has already normalized a request to equal host and origin authorities. Both images verify the existing origin decisions during the build.
 
@@ -13,7 +13,7 @@
 
 ### Features
 
-- Both images use ComfyUI v0.47.0 with native Depth Anything 3 and Qwen Image 2.1 nodes. CPU startup checks verify their registered schemas without loading model weights.
+- ComfyUI v0.47.0 introduced the native Depth Anything 3 and Qwen Image 2.1 nodes to these images. CPU startup checks continue to verify their registered schemas on v0.48.0 without loading model weights.
 - `workflows/inpaint-crop-stitch.json`: FLUX.1 Fill dev inpainting with Inpaint Crop and Stitch (API format).
 - `tools/inpaint-run` 0.1.0: Typer CLI that injects image, mask and prompt, waits on the history outputs and downloads the result; `check` verifies node classes and model files.
 - `docs/adr/comfyui_inpaint_workflow_adr.md` and `docs/README.md`.

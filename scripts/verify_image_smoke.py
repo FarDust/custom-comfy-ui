@@ -31,7 +31,7 @@ import uuid
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 from zipfile import BadZipFile, ZipFile
 
 import httpx
@@ -511,7 +511,10 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
 
 
 @app.command()
-def main(image: str = typer.Argument(..., help="Local Docker image tag to verify")) -> None:
+def main(
+    image: str = typer.Argument(..., help="Local Docker image tag to verify"),
+    qualify_protected_mask: Annotated[bool, typer.Option("--qualify-protected-mask")] = False,
+) -> None:
     cfg = SmokeSettings()
     console.print(f"[bold]Verifying static runtime contract for[/bold] {image}")
     static_info = verify_static_runtime(image, timeout=cfg.command_timeout_s)
@@ -523,7 +526,15 @@ def main(image: str = typer.Argument(..., help="Local Docker image tag to verify
     console.print("[green]CPU HTTP startup and custom_nodes route verified.[/green]")
     gallery_info = verify_gallery_packaging(image, cfg.command_timeout_s)
     console.print("[green]Opt-in gallery extension and authenticated route boundary verified.[/green]")
-    print(json.dumps({"image": image, "static": static_info, "http": http_info, "gallery": gallery_info}, indent=2))
+    result = {"image": image, "static": static_info, "http": http_info, "gallery": gallery_info}
+    if qualify_protected_mask:
+        probe = Path(__file__).with_name("verify_protected_mask_hosted.py")
+        qualification = _run([
+            "uv", "run", "--script", str(probe), "--candidate-image", image,
+            "--expected-core", EXPECTED_COMFYUI_VERSION, "--expected-manager", EXPECTED_MANAGER_VERSION,
+        ], timeout=240)
+        result["protected_mask"] = json.loads(qualification.stdout)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

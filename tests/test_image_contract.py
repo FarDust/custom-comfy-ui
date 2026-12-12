@@ -151,6 +151,16 @@ def test_pr_workflow_grants_no_oidc_token_and_separates_publish() -> None:
     pr_build_step = next(s for s in pr_job["steps"] if s["name"] == "Build candidate Docker image without pushing")
     assert "scope=${{ steps.image-name.outputs.name }}" in pr_build_step["with"]["cache-from"]
     assert "scope=${{ steps.image-name.outputs.name }}" in pr_build_step["with"]["cache-to"]
+    assert pr_build_step["with"]["labels"].splitlines() == [
+        "org.opencontainers.image.revision=${{ github.sha }}",
+        "io.fardust.comfyui.pr-head=${{ github.event.pull_request.head.sha }}",
+        "io.fardust.comfyui.pr-dockerfile=${{ matrix.dockerfile }}",
+    ]
+    pr_smoke_step = next(s for s in pr_job["steps"] if s["name"] == "Verify candidate image runtime and CPU HTTP startup")
+    assert pr_smoke_step["env"]["LOCAL_TAG"] == "${{ steps.image-name.outputs.local_tag }}"
+    assert pr_smoke_step["env"]["COMFYUI_PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    assert pr_smoke_step["env"]["COMFYUI_PR_DOCKERFILE"] == "${{ matrix.dockerfile }}"
+    assert '"$LOCAL_TAG" --qualify-protected-mask' in pr_smoke_step["run"]
 
     branch_job = deploy["jobs"]["publish-branch-images"]
     assert branch_job["if"] == "${{ github.event_name != 'pull_request' }}"
