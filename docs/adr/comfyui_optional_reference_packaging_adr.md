@@ -134,12 +134,23 @@ The builder compiles in an isolated network namespace after fetching the
 locked dependencies. The candidate image stays local with no published ports.
 The witness runs Chromium under the standard runner user in the candidate's
 network namespace, using the otherwise genuine runtime and a synthetic input.
+The workflow opens the Docker-owned namespace by its sandbox identity first,
+then compares the pinned file descriptor with the network namespace reported
+by the exact fixture generation before entering it. The launcher closes that
+descriptor before running Chromium as the standard runner user.
 This path does not require the upstream DevTools extension. The existing
 upstream browser regression with its fixture-supplied metadata remains part
 of the frontend patch and a distinct test.
 
 The hosted gate checks served assets, both real node registrations and the
-protected-mask and reference CPU queue cases. The Chromium witness checks the
+protected-mask and reference CPU queue cases. First it verifies service
+readiness on the isolated loopback with a bounded probe targeted by Docker
+container ID. For a failed CPU phase, the job records the command exit,
+available PID and cgroup
+memory samples, and the owned container's terminal state and recent events
+before cleanup. The 4 GiB RAM, no additional swap and 256 PID limits match
+the stock protected-mask witness. Both native queue witnesses keep their
+existing time limits. The Chromium witness checks the
 genuine App picker, file upload and preview, clear, workflow serialization and
 reopen, and normal definition refresh. The full private r4, which carries
 editing prompts and model references, needs its own authorized qualification.
