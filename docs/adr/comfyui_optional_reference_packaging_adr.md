@@ -242,8 +242,11 @@ The default pnpm metadata cache follows `HOME`, which is disposable in both
 containers. Give fetch and install the same dedicated cache path and transfer
 only the three public npm registry mirrors that pnpm 12.23.0 uses for abbreviated,
 full and filtered full packuments. Inventory all mirrors before copying regular
-JSONL files, with combined limits of 16,384 files, 512 MiB and 32,768 directory
-entries. Promote the cache only after staging succeeds. Preserve lockfile and
+JSONL files, with combined limits of 16,384 files, 768 MiB and 32,768 directory
+entries. The previous 512 MiB allowance rejected the pinned workspace. Its
+stock lockfile-only verification alone produced about 599 MiB of public metadata.
+Report byte-limit rejection as a fixed category without logging cache paths.
+Promote the cache only after staging succeeds. Preserve lockfile and
 release-age checks while excluding arbitrary verifier caches, private registries
 and executable caches.
 

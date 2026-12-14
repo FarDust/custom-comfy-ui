@@ -283,6 +283,7 @@ runs:
             /ERR_PNPM_FETCH_401|ERR_PNPM_FETCH_403/ { denied = 1 }
             /ERR_PNPM_NO_OFFLINE_TARBALL/ { offline_tarball = 1 }
             /ERR_PNPM_NO_OFFLINE_META/ { offline_metadata = 1 }
+            /^PNPM_PUBLIC_METADATA_BYTE_LIMIT$/ { metadata_capacity = 1 }
             /ERR_PNPM_UNEXPECTED_STORE/ { unexpected_store = 1 }
             /ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL|ELIFECYCLE|ERR_PNPM_IGNORED_BUILDS/ { lifecycle = 1 }
             /ERR_PNPM_FETCH_404|ERR_PNPM_NO_MATCHING_VERSION/ { missing = 1 }
@@ -297,6 +298,7 @@ runs:
               else if (denied) print "registry-denied";
               else if (offline_tarball) print "offline-tarball";
               else if (offline_metadata) print "offline-metadata";
+              else if (metadata_capacity) print "metadata-capacity";
               else if (unexpected_store) print "unexpected-store";
               else if (lifecycle) print "lifecycle";
               else if (missing) print "package-unavailable";
@@ -307,7 +309,7 @@ runs:
               else print "unclassified";
             }' || true)"
           case "$category" in
-            cli-argument|lockfile|package-integrity-or-patch|registry-denied|offline-tarball|offline-metadata|unexpected-store|lifecycle|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
+            cli-argument|lockfile|package-integrity-or-patch|registry-denied|offline-tarball|offline-metadata|metadata-capacity|unexpected-store|lifecycle|package-unavailable|network|disk|filesystem|toolchain|unclassified) ;;
             *) category=unavailable ;;
           esac
           printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s daemon_error=%s attach_stderr=%s\n' \
@@ -456,7 +458,11 @@ runs:
                   \$0 == \"dir\" { next }
                   /^[0-9]+$/ {
                     bytes += \$0;
-                    if (++files > file_limit || bytes > byte_limit) exit 1;
+                    if (++files > file_limit) exit 1;
+                    if (bytes > byte_limit) {
+                      print \"PNPM_PUBLIC_METADATA_BYTE_LIMIT\" > \"/dev/stderr\";
+                      exit 1;
+                    }
                     next
                   }
                   { exit 1 }
@@ -501,7 +507,7 @@ runs:
             test "$(git hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB" &&
             test "$(git hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB" &&
             test -x "$FFMPEG_BIN" || exit 65
-          copy_public_metadata /fetch /output 16384 536870912 32768 || exit 69
+          copy_public_metadata /fetch /output 16384 805306368 32768 || exit 69
           accept_verification_seal() {
             proof="$1"
             (

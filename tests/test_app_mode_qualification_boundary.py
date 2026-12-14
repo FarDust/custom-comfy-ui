@@ -146,6 +146,7 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
         ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_META", "offline-metadata"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_UNEXPECTED_STORE", "unexpected-store"),
         ("build", "false 69 false", "metadata-handoff", "no supported marker", "unclassified"),
+        ("build", "false 69 false", "metadata-handoff", "PNPM_PUBLIC_METADATA_BYTE_LIMIT", "metadata-capacity"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
         ("build", "false 137 true", "container-start-or-exit", "no supported marker", "unclassified"),
         ("fetch", "not an inspect receipt", "container-start-or-exit", "unexpected argument", "cli-argument"),
@@ -402,7 +403,7 @@ def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) 
     end = program.index("  mkdir /output/frontend", start)
     handoff = program[start:end]
     assert program.count("--cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/") == 3
-    assert "copy_public_metadata /fetch /output 16384 536870912 32768 || exit 69" in program
+    assert "copy_public_metadata /fetch /output 16384 805306368 32768 || exit 69" in program
 
     cache = tmp_path / "fetch" / "pnpm-cache"
     version = cache / "v12"
@@ -461,6 +462,8 @@ def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) 
         assert result.returncode != 0, result.stderr
         assert list(target.iterdir()) == []
         receipt = tmp_path / "copy-receipt"
+        if case == "byte-cap":
+            assert result.stderr.splitlines().count("PNPM_PUBLIC_METADATA_BYTE_LIMIT") == 1
         if case == "copy-failure":
             assert receipt.read_text(encoding="utf-8").splitlines() == ["copy"] * 2
         else:
