@@ -479,12 +479,13 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
     source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
     function = source[source.index("report_sandbox_failure() {"):source.index("run_sandbox() {")]
     lines = "\n".join([
-        "NCC_FRONTEND_MEMORY after-typecheck 150000 500000 0",
-        "NCC_FRONTEND_MEMORY after-typecheck 200000 600000 1",
-        "NCC_FRONTEND_MEMORY before-typecheck 100000 300000 0",
-        "NCC_FRONTEND_MEMORY after-bundle 1 123456789012345678901 1",
-        "NCC_FRONTEND_MEMORY after-typecheck 9 9 9 ::error::untrusted",
-        "NCC_FRONTEND_MEMORY unknown 4 4 4",
+        "NCC_FRONTEND_MEMORY after-typecheck 150000 500000 0 110000 30000 4000",
+        "NCC_FRONTEND_MEMORY after-typecheck 200000 600000 1 150000 40000 5000",
+        "NCC_FRONTEND_MEMORY before-typecheck 100000 300000 0 70000 20000 1000",
+        "NCC_FRONTEND_MEMORY after-bundle 1 123456789012345678901 1 1 1 0",
+        "NCC_FRONTEND_MEMORY after-typecheck 9 9 9 9 invalid 1",
+        "NCC_FRONTEND_MEMORY after-typecheck 9 9 9 9 9 9 ::error::untrusted",
+        "NCC_FRONTEND_MEMORY unknown 4 4 4 4 4 4",
     ])
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-c", function
@@ -495,9 +496,9 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
     assert result.stdout == ""
     assert result.stderr.splitlines()[1:] == [
         "Advisory frontend memory: checkpoint=before-typecheck current_bytes=100000 "
-        "cumulative_peak_bytes=300000 oom_kill_count=0",
+        "cumulative_peak_bytes=300000 oom_kill_count=0 anon_bytes=70000 file_bytes=20000 shmem_bytes=1000",
         "Advisory frontend memory: checkpoint=after-typecheck current_bytes=200000 "
-        "cumulative_peak_bytes=600000 oom_kill_count=1",
+        "cumulative_peak_bytes=600000 oom_kill_count=1 anon_bytes=150000 file_bytes=40000 shmem_bytes=5000",
     ]
 
 
@@ -518,7 +519,13 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     end = source.index("\n' --env FFMPEG_BIN", start)
     cgroup = tmp_path / "cgroup"
     cgroup.mkdir()
-    for name, content in {"memory.current": "100\n", "memory.peak": "200\n", "memory.events": "oom_kill 1\n"}.items():
+    files = {
+        "memory.current": "100\n",
+        "memory.peak": "200\n",
+        "memory.events": "oom_kill 1\n",
+        "memory.stat": "anon 70\nfile 20\nshmem 5\n",
+    }
+    for name, content in files.items():
         (cgroup / name).write_text(content, encoding="utf-8")
     guest = source[start:end].replace("/sys/fs/cgroup", '"$FIXTURE_CGROUP"')
     pnpm = 'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; printf "%s\\n" "$2"; test "$2" != "$FIXTURE_FAIL"; }\n'
@@ -549,8 +556,36 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     if receipt_error != "none":
         assert lines == expected
         return
-    assert lines[len(expected)] == "NCC_FRONTEND_MEMORY before-typecheck 100 200 1"
-    assert lines[-1] == f"NCC_FRONTEND_MEMORY {last_checkpoint} 100 200 1"
+    assert lines[len(expected)] == "NCC_FRONTEND_MEMORY before-typecheck 100 200 1 70 20 5"
+    assert lines[-1] == f"NCC_FRONTEND_MEMORY {last_checkpoint} 100 200 1 70 20 5"
+
+
+@pytest.mark.parametrize("memory_stat", [
+    "anon 1\nfile 2\n",
+    "anon 1\nanon 9\nfile 2\nshmem 1\n",
+    "anon 1\nfile 2 unexpected\nshmem 1\n",
+])
+def test_frontend_memory_probe_omits_unavailable_or_duplicate_counters(tmp_path, memory_stat) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    start = source.index("record_frontend_memory() (")
+    end = source.index("before_typecheck=", start)
+    for name, content in {
+        "memory.current": "100\n",
+        "memory.peak": "200\n",
+        "memory.events": "oom_kill 1\n",
+        "memory.stat": memory_stat,
+    }.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-eu", "-c", source[start:end]
+         + 'record_frontend_memory after-typecheck "$1"', "fixture", str(tmp_path)],
+        capture_output=True, text=True, check=True, timeout=8,
+    )
+    assert result.stdout == ""
+    assert result.stderr == ""
 
 
 def test_app_mode_prepare_build_step_parses_as_bash() -> None:

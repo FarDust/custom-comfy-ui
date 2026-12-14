@@ -274,9 +274,12 @@ configuration from the pinned workspace's combined build. Phase-specific
 exit codes and bounded cgroup memory checkpoints distinguish typecheck from
 bundling after an OOM. Print captured checkpoints together after the failed
 phase so verbose tool output does not displace earlier samples from the
-bounded log tail. Each checkpoint reports current and cumulative peak bytes
-and the cumulative OOM-kill count. The host displays at most the last valid
-numeric receipt per known checkpoint. These guest receipts are advisory.
+bounded log tail. Each checkpoint reports current and cumulative peak bytes,
+the cumulative OOM-kill count, and the anonymous, file and shared-memory
+charges. The Linux file charge includes shared memory. Compare these values
+as categories, without adding shared memory to file again. The host displays
+at most the last valid numeric receipt per known checkpoint. Guest receipts
+are advisory.
 A process can emit a matching marker, and a whole-container OOM can leave
 none. Use Docker's OOM state as the primary evidence of a cgroup kill.
 
