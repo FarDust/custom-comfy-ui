@@ -182,9 +182,24 @@ runs:
         umask 077
         export DOCKER_CONFIG="$work/toolchain-docker"
         owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-        mkdir "$work/fetch-input" "$work/fetch-output" "$work/build-output"
-        git -C "$work/frontend" archive "$FRONTEND_TREE" -- pnpm-lock.yaml pnpm-workspace.yaml patches |
-          tar -xf - --no-same-owner --no-same-permissions -C "$work/fetch-input"
+        seal="$work/offline-seal"
+        mkdir "$work/fetch-input" "$work/fetch-output" "$work/build-output" "$seal"
+        [[ "$owner" =~ ^[0-9]+-[0-9]+$ && "$GITHUB_JOB" =~ ^[A-Za-z0-9_-]+$ &&
+           "${work##*/}" =~ ^comfy-app-mode\.[A-Za-z0-9]{8}$ ]]
+        memo_owner="$owner/$GITHUB_JOB/${work##*/}"
+        manifest_paths="$(git -C "$work/frontend" ls-tree -r --name-only "$FRONTEND_TREE" -- apps packages tools |
+          LC_ALL=C awk '/^(apps|packages|tools)(\/[A-Za-z0-9_.-]+)+\/package\.json$/ {print}')"
+        [[ -n "$manifest_paths" ]]
+        mapfile -t manifests <<<"$manifest_paths"
+        git -C "$work/frontend" archive "$FRONTEND_TREE" -- pnpm-lock.yaml pnpm-workspace.yaml patches \
+          package.json "${manifests[@]}" | tar -xf - --no-same-owner --no-same-permissions -C "$work/fetch-input"
+        test -z "$(find "$work/fetch-input" ! -type d ! -type f -print -quit)"
+        jq -e '.packageManager == "pnpm@12.23.0"' "$work/fetch-input/package.json" >/dev/null
+        (
+          cd "$work/fetch-input"
+          sha256sum package.json "${manifests[@]}"
+        ) >"$seal/workspace.sha256"
+        manifest_digest="$(sha256sum "$seal/workspace.sha256" | cut -d " " -f 1)"
         test "$(git hash-object "$work/fetch-input/pnpm-lock.yaml")" = "$FRONTEND_LOCK_BLOB"
         test "$(git hash-object "$work/fetch-input/pnpm-workspace.yaml")" = "$FRONTEND_WORKSPACE_BLOB"
         git -C "$work/frontend" archive --output="$work/frontend.tar" "$FRONTEND_TREE"
@@ -257,6 +272,8 @@ runs:
             build:67) stage=vitest ;;
             build:68) stage=frontend-build ;;
             build:69) stage=metadata-handoff ;;
+            fetch:70) stage=online-policy-verification ;;
+            build:71) stage=verification-seal ;;
             *) stage=container-start-or-exit ;;
           esac
           category="$(timeout 8 docker logs --tail 80 "$fixture" 2>&1 | LC_ALL=C awk '
@@ -305,7 +322,7 @@ runs:
           if [[ "$phase" == fetch || "$phase" == startup-probe ]]; then
             expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/fetch-input"               '[[$tools, "/toolchain"], [$input, "/input"]] | sort')"
           else
-            expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/frontend.tar" --arg fetch "$work/fetch-output"               '[[$tools, "/toolchain"], [$input, "/source.tar"], [$fetch, "/fetch"]] | sort')"
+            expected_ro="$(jq -cn --arg tools "$work/toolchain" --arg input "$work/frontend.tar" --arg fetch "$work/fetch-output" --arg seal "$seal"               '[[$tools, "/toolchain"], [$input, "/source.tar"], [$fetch, "/fetch"], [$seal, "/proof"]] | sort')"
           fi
           fixture="$(docker create --pull=never --network "$network" --read-only --cgroupns private --no-healthcheck \
             --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
@@ -356,13 +373,60 @@ runs:
           test -x /toolchain/node/bin/node && test -r /input/pnpm-lock.yaml && test -w /output || exit 60
         ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
         echo 'Isolated frontend startup probe passed'
+        fetch_started_at="$(date -u +%s)"
         run_sandbox fetch bridge "$work/fetch-output" '
           test "$(node --version)" = v26.8.2 || exit 61
           test "$(pnpm --version)" = 12.23.0 || exit 62
           mkdir /output/frontend &&
             cp -a /input/. /output/frontend/ && cd /output/frontend || exit 63
           pnpm fetch --frozen-lockfile --ignore-scripts --ignore-pnpmfile --store-dir /output/store             --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 64
+          test -d /output/pnpm-cache && test ! -L /output/pnpm-cache &&
+            rm -f -- /output/pnpm-cache/lockfile-verified.jsonl || exit 70
+          pnpm install --lockfile-only --frozen-lockfile --no-trust-lockfile --ignore-scripts --ignore-pnpmfile \
+            --store-dir /output/store --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 70
+          cmp -s pnpm-lock.yaml /input/pnpm-lock.yaml && cmp -s pnpm-workspace.yaml /input/pnpm-workspace.yaml || exit 70
         ' --mount "type=bind,source=$work/fetch-input,target=/input,readonly"
+
+        # This stock pnpm result crosses only from the just-retired sandbox
+        # to the network-none sandbox. It is never saved as a workflow cache.
+        memo="$work/fetch-output/pnpm-cache/lockfile-verified.jsonl"
+        if [[ ! -f "$memo" || -L "$memo" || "$(realpath -e "$memo")" != "$memo" ]]; then
+          echo 'Fresh pnpm verification record is missing or has invalid ownership' >&2
+          exit 1
+        fi
+        memo_bytes="$(stat -c %s "$memo")"
+        if (( memo_bytes <= 0 || memo_bytes > 65536 )); then
+          echo 'Fresh pnpm verification record exceeds its byte contract' >&2
+          exit 1
+        fi
+        if ! jq -es '
+          length == 1 and (.[0] |
+            (.lockfile.hash | type == "string" and test("^[0-9a-f]{64}$")) and
+            (.lockfile.path == "/output/frontend/pnpm-lock.yaml" or .lockfile.path == "") and
+            (.verifiedAt | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T")) and
+            (.policy.minimumReleaseAge | type == "number" and . >= 1440) and
+            .policy.integrityRequired == true and .policy.tarballUrlBinding == true and
+            .policy.blockExoticSubdeps == true and
+            (.policy.blockExoticSubdepsScope | type == "string" and test("^[0-9a-f]{64}$"))
+          )' "$memo" >/dev/null 2>&1; then
+          echo 'Fresh pnpm verification record does not match the required policy shape' >&2
+          exit 1
+        fi
+        verified_at="$(jq -r '.verifiedAt' "$memo")"
+        if ! verified_epoch="$(date -u --date="$verified_at" +%s 2>/dev/null)" ||
+           (( verified_epoch < fetch_started_at || verified_epoch > $(date -u +%s) )); then
+          echo 'Fresh pnpm verification record is outside this run' >&2
+          exit 1
+        fi
+        cp -- "$memo" "$seal/lockfile-verified.jsonl"
+        jq -cS '.policy' "$memo" >"$seal/policy.json"
+        policy_digest="$(sha256sum "$seal/policy.json" | cut -d " " -f 1)"
+        printf '%s\n' "$memo_owner" '12.23.0' "$FRONTEND_LOCK_BLOB" "$FRONTEND_WORKSPACE_BLOB" \
+          "$manifest_digest" "$policy_digest" >"$seal/identity"
+        (
+          cd "$seal"
+          sha256sum workspace.sha256 lockfile-verified.jsonl policy.json identity >SHA256SUMS
+        )
         run_sandbox build none "$work/build-output" '
           copy_public_metadata() (
             cd "$1" || exit 1
@@ -438,12 +502,43 @@ runs:
             test "$(git hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB" &&
             test -x "$FFMPEG_BIN" || exit 65
           copy_public_metadata /fetch /output 16384 536870912 32768 || exit 69
-          pnpm install --offline --frozen-lockfile --store-dir /output/store             --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 66
+          accept_verification_seal() {
+            proof="$1"
+            (
+              cd "$proof" && sha256sum --status -c SHA256SUMS
+            ) &&
+              printf "%s\n" "$MEMO_OWNER" "12.23.0" "$FRONTEND_LOCK_BLOB" "$FRONTEND_WORKSPACE_BLOB" \
+                "$MANIFEST_DIGEST" "$POLICY_DIGEST" | cmp -s "$proof/identity" - &&
+              sha256sum --status -c "$proof/workspace.sha256" &&
+              (
+                # Version reporting can resolve a pnpm pin in a workspace.
+                neutral="$(mktemp -d /tmp/pnpm-version.XXXXXXXX)" || exit 1
+                trap "rmdir -- \"\$neutral\"" EXIT
+                for directory in / /tmp "$neutral"; do
+                  for marker in package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc; do
+                    candidate="${directory%/}/$marker"
+                    test ! -e "$candidate" && test ! -L "$candidate" || exit 1
+                  done
+                done
+                cd "$neutral" || exit 1
+                version="$(pnpm --version)" || {
+                  printf "pnpm version identity command failed (exit %s)\n" "$?" >&2
+                  exit 1
+                }
+                test "$version" = 12.23.0 &&
+                  cd /tmp && rmdir -- "$neutral" && trap - EXIT
+              )
+          }
+          accept_verification_seal /proof &&
+            cp -- /proof/lockfile-verified.jsonl /output/pnpm-cache/lockfile-verified.jsonl || exit 71
+          pnpm install --offline --frozen-lockfile --no-trust-lockfile --store-dir /output/store             --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 66
           pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
             src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts || exit 67
           pnpm build || exit 68
         ' --env FFMPEG_BIN=/toolchain/ffmpeg/bin/ffmpeg \
           --env "FRONTEND_LOCK_BLOB=$FRONTEND_LOCK_BLOB" --env "FRONTEND_WORKSPACE_BLOB=$FRONTEND_WORKSPACE_BLOB" \
+          --env "MEMO_OWNER=$memo_owner" --env "MANIFEST_DIGEST=$manifest_digest" --env "POLICY_DIGEST=$policy_digest" \
+          --mount "type=bind,source=$seal,target=/proof,readonly" \
           --mount "type=bind,source=$work/frontend.tar,target=/source.tar,readonly" \
           --mount "type=bind,source=$work/fetch-output,target=/fetch,readonly"
         test "$(git -C "$work/frontend" write-tree)" = "$FRONTEND_TREE"
@@ -478,7 +573,7 @@ runs:
         )
         manifest="$(sha256sum "$packet/frontend/SHA256SUMS" | cut -d ' ' -f1)"
         # Only trusted host assembly survives; remove the closed guest work trees.
-        for scratch in "$work/fetch-output" "$work/build-output"; do
+        for scratch in "$work/fetch-output" "$work/build-output" "$work/offline-seal"; do
           test "$(realpath "$scratch")" = "$scratch"
           rm -rf -- "$scratch"
           test ! -e "$scratch"

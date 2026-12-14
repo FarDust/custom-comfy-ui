@@ -243,8 +243,26 @@ containers. Give fetch and install the same dedicated cache path and transfer
 only the three public npm registry mirrors that pnpm 12.23.0 uses for abbreviated,
 full and filtered full packuments. Inventory all mirrors before copying regular
 JSONL files, with combined limits of 16,384 files, 512 MiB and 32,768 directory
-entries. Promote the cache only after staging succeeds. Preserve lockfile and release-age checks
-while excluding verification verdicts, private registries and executable caches.
+entries. Promote the cache only after staging succeeds. Preserve lockfile and
+release-age checks while excluding arbitrary verifier caches, private registries
+and executable caches.
+
+The public packument mirrors alone can be incomplete. pnpm can use an npm
+attestation timestamp when online, then needs the full packument to verify the
+same entry offline. The connected stage receives the exact signed workspace
+manifests and runs a script-free frozen lockfile-only install to let pnpm verify
+the complete importer scope. Start that verification with an empty verdict file
+and seal only its fresh native record with the job identity, version, lock,
+workspace manifests and policy. The offline stage checks the seal, then lets
+the same pnpm version decide whether the lock and active policy match its record.
+No shared cache or trust-lockfile override participates. Check the pinned
+binary's version in a fresh directory under the offline container's private
+`/tmp`. Reject ancestor project manifests or configuration. This probe avoids
+workspace pin discovery, which can consult package metadata even during version
+reporting. Seal verification and the frozen install still run against the exact
+workspace, with the pinned upstream engine lock unchanged.
+[pnpm's pinned version pre-command](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/cli/src/cli_args/pre_command/execute.rs).
+[pnpm's workspace offline verification fix](https://github.com/pnpm/pnpm/pull/18410).
 [Exact pnpm metadata cache implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/resolving-npm-resolver/src/fetch_full_metadata_cached.rs).
 
 The lock-pinned `ffmpeg-static@5.3.0` lifecycle expects an FFmpeg binary from

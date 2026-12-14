@@ -332,7 +332,7 @@ def test_offline_install_reuses_virtual_store_at_identical_paths_and_verified_ff
     assert 'cp -a --parents store frontend/node_modules /output' in build
     assert 'test -f /fetch/frontend/node_modules/.modules.yaml' in build
     assert 'test ! -L /fetch/frontend/node_modules' in build
-    before_install = build.split("pnpm install --offline --frozen-lockfile --store-dir /output/store", 1)[0]
+    before_install = build.split("pnpm install --offline --frozen-lockfile --no-trust-lockfile --store-dir /output/store", 1)[0]
     assert 'test "$(git hash-object pnpm-lock.yaml)" = "$FRONTEND_LOCK_BLOB"' in before_install
     assert 'test "$(git hash-object pnpm-workspace.yaml)" = "$FRONTEND_WORKSPACE_BLOB"' in before_install
     assert 'test -x "$FFMPEG_BIN"' in before_install
@@ -401,7 +401,7 @@ def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) 
     start = program.index("copy_public_metadata() (")
     end = program.index("  mkdir /output/frontend", start)
     handoff = program[start:end]
-    assert program.count("--cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/") == 2
+    assert program.count("--cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/") == 3
     assert "copy_public_metadata /fetch /output 16384 536870912 32768 || exit 69" in program
 
     cache = tmp_path / "fetch" / "pnpm-cache"
@@ -466,3 +466,103 @@ def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) 
         else:
             assert not receipt.exists()
     assert result.stdout == ""
+
+
+def test_app_mode_prepare_build_step_parses_as_bash() -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-n"], input=source, capture_output=True,
+        check=False, text=True, timeout=8,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_connected_verification_uses_only_signed_inputs_and_keeps_scripts_off() -> None:
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    connected, offline = source.split("run_sandbox build none", 1)
+    assert 'ls-tree -r --name-only "$FRONTEND_TREE" -- apps packages tools' in connected
+    assert 'package.json "${manifests[@]}" | tar -xf -' in connected
+    assert 'pnpm install --lockfile-only --frozen-lockfile --no-trust-lockfile --ignore-scripts --ignore-pnpmfile' in connected
+    assert connected.index('rm -f -- /output/pnpm-cache/lockfile-verified.jsonl') < connected.index('pnpm install --lockfile-only')
+    assert 'cmp -s pnpm-lock.yaml /input/pnpm-lock.yaml' in connected
+    assert 'memo_bytes > 65536' in connected and 'verified_epoch < fetch_started_at' in connected
+    assert '.policy.integrityRequired == true and .policy.tarballUrlBinding == true' in connected
+    assert '--mount "type=bind,source=$seal,target=/proof,readonly"' in offline
+    assert offline.index('accept_verification_seal /proof') < offline.index('pnpm install --offline')
+    assert offline.index('sha256sum --status -c "$proof/workspace.sha256"') < offline.index('cd "$neutral"')
+    assert offline.index('cd "$neutral"') < offline.index('version="$(pnpm --version)"')
+    assert 'neutral="$(mktemp -d /tmp/pnpm-version.XXXXXXXX)"' in offline
+    assert 'for directory in / /tmp "$neutral"; do' in offline
+    assert "pnpm install --offline --frozen-lockfile --no-trust-lockfile" in offline
+    assert "--ignore-scripts" not in offline
+
+
+@pytest.mark.parametrize("case", ["valid", "stale-job", "changed-lock", "changed-workspace", "changed-manifest",
+                                  "changed-policy", "wrong-version", "version-command-failed"])
+def test_verification_seal_rejects_custody_drift_before_copy(tmp_path, case) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    start = source.index("accept_verification_seal() {")
+    end = source.index("  accept_verification_seal /proof", start)
+    helper = source[start:end]
+
+    proof = tmp_path / "proof"
+    proof.mkdir()
+    package_manifest = b'{"name":"workspace-fixture"}\n'
+    (tmp_path / "package.json").write_bytes(package_manifest)
+    workspace_receipt = hashlib.sha256(package_manifest).hexdigest() + "  package.json\n"
+    manifest_digest = hashlib.sha256(workspace_receipt.encode()).hexdigest()
+    policy = b'{"minimumReleaseAge":1440,"integrityRequired":true}\n'
+    policy_digest = hashlib.sha256(policy).hexdigest()
+    owner, lock, workspace = "1234-1/build/comfy-app-mode.123abcDE", "a" * 40, "b" * 40
+    payload = {
+        "lockfile-verified.jsonl": b'{"synthetic":"memo fixture"}\n',
+        "policy.json": policy,
+        "workspace.sha256": workspace_receipt.encode(),
+        "identity": ("\n".join([owner, "12.23.0", lock, workspace, manifest_digest, policy_digest]) + "\n").encode(),
+    }
+    for name, content in payload.items():
+        (proof / name).write_bytes(content)
+    checks = "".join(f"{hashlib.sha256(content).hexdigest()}  {name}\n" for name, content in payload.items())
+    (proof / "SHA256SUMS").write_bytes(checks.encode())
+
+    env = {
+        **os.environ,
+        "MEMO_OWNER": "1234-2/build/comfy-app-mode.123abcDE" if case == "stale-job" else owner,
+        "FRONTEND_LOCK_BLOB": "c" * 40 if case == "changed-lock" else lock,
+        "FRONTEND_WORKSPACE_BLOB": "d" * 40 if case == "changed-workspace" else workspace,
+        "MANIFEST_DIGEST": manifest_digest,
+        "POLICY_DIGEST": policy_digest,
+        "FIXTURE_PNPM_VERSION": "12.22.0" if case == "wrong-version" else "12.23.0",
+        "FIXTURE_PNPM_STATUS": "2" if case == "version-command-failed" else "0",
+        "FIXTURE_PNPM_CWD": str(tmp_path / "identity-cwd"),
+    }
+    if case == "changed-manifest":
+        (tmp_path / "package.json").write_bytes(b'{"name":"another-fixture"}\n')
+    if case == "changed-policy":
+        (proof / "policy.json").write_bytes(b'{"minimumReleaseAge":0}\n')
+    launcher = (
+        'pnpm() { test "$1" = --version && test ! -e package.json || return 97; '
+        'case "$PWD" in */pnpm-version.*) ;; *) return 97 ;; esac; '
+        'printf "%s\\n" "$PWD" > "$FIXTURE_PNPM_CWD"; '
+        'printf "%s\\n" "$FIXTURE_PNPM_VERSION"; return "$FIXTURE_PNPM_STATUS"; }\n'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", launcher + helper
+         + 'accept_verification_seal "$PWD/proof" && cp -- proof/lockfile-verified.jsonl accepted.jsonl'],
+        capture_output=True, check=False, cwd=tmp_path, env=env, text=True, timeout=8,
+    )
+    assert result.returncode == (0 if case == "valid" else 1), result.stderr
+    assert result.stdout == ""
+    assert (tmp_path / "accepted.jsonl").is_file() == (case == "valid")
+    if case in {"valid", "wrong-version", "version-command-failed"}:
+        neutral_cwd = Path((tmp_path / "identity-cwd").read_text(encoding="utf-8").strip())
+        assert neutral_cwd.parent == Path("/tmp")
+        assert not neutral_cwd.exists()
+    if case == "version-command-failed":
+        assert result.stderr == "pnpm version identity command failed (exit 2)\n"
