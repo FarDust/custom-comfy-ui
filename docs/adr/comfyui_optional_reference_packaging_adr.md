@@ -61,7 +61,7 @@ carrier before advancing the overlay's lock. The private workflow and its inputs
    Run the build without build credentials and with outbound traffic disabled
    once the declared dependencies have been fetched. Preserve any install
    failure for diagnosis instead of relaxing the lockfile.
-3. Run upstream's `pnpm build` with `DISTRIBUTION=localhost`,
+3. Run upstream's `pnpm run typecheck` and `pnpm run build:dist` with `DISTRIBUTION=localhost`,
    `USE_PROD_CONFIG=true` and `ENABLE_MINIFY=true`. Record exact environment,
    tool versions, source tree, lock blob and patch digest. Record the upstream
    commit in `FRONTEND_COMMIT_HASH`; use the tree and artifact digests to
@@ -267,6 +267,18 @@ workspace, with the pinned upstream engine lock unchanged.
 [pnpm's pinned version pre-command](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/cli/src/cli_args/pre_command/execute.rs).
 [pnpm's workspace offline verification fix](https://github.com/pnpm/pnpm/pull/18410).
 [Exact pnpm metadata cache implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/resolving-npm-resolver/src/fetch_full_metadata_cached.rs).
+
+Run upstream's typecheck and distribution build as separate commands inside
+the same network-disabled sandbox. These aliases keep the typecheck and Vite
+configuration from the pinned workspace's combined build. Phase-specific
+exit codes and bounded cgroup memory checkpoints distinguish typecheck from
+bundling after an OOM. Print captured checkpoints together after the failed
+phase so verbose tool output does not displace earlier samples from the
+bounded log tail. Each checkpoint reports current and cumulative peak bytes
+and the cumulative OOM-kill count. The host displays at most the last valid
+numeric receipt per known checkpoint. These guest receipts are advisory.
+A process can emit a matching marker, and a whole-container OOM can leave
+none. Use Docker's OOM state as the primary evidence of a cgroup kill.
 
 The lock-pinned `ffmpeg-static@5.3.0` lifecycle expects an FFmpeg binary from
 release `b6.1.1`. The previous connected fetch performed that download.

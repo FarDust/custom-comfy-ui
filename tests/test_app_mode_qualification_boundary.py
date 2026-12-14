@@ -145,6 +145,7 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
         ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_TARBALL", "offline-tarball"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_META", "offline-metadata"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_UNEXPECTED_STORE", "unexpected-store"),
+        ("build", "false 72 true", "frontend-typecheck", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
         ("build", "false 69 false", "metadata-handoff", "no supported marker", "unclassified"),
         ("build", "false 69 false", "metadata-handoff", "PNPM_PUBLIC_METADATA_BYTE_LIMIT", "metadata-capacity"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
@@ -469,6 +470,87 @@ def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) 
         else:
             assert not receipt.exists()
     assert result.stdout == ""
+
+
+def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    function = source[source.index("report_sandbox_failure() {"):source.index("run_sandbox() {")]
+    lines = "\n".join([
+        "NCC_FRONTEND_MEMORY after-typecheck 150000 500000 0",
+        "NCC_FRONTEND_MEMORY after-typecheck 200000 600000 1",
+        "NCC_FRONTEND_MEMORY before-typecheck 100000 300000 0",
+        "NCC_FRONTEND_MEMORY after-bundle 1 123456789012345678901 1",
+        "NCC_FRONTEND_MEMORY after-typecheck 9 9 9 ::error::untrusted",
+        "NCC_FRONTEND_MEMORY unknown 4 4 4",
+    ])
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", function
+         + 'timeout() { printf "%s\\n" "$GUEST_TEXT"; }\n'
+         + 'fixture=owned; report_sandbox_failure build 72 "false 72 true" none none'],
+        env={**os.environ, "GUEST_TEXT": lines}, capture_output=True, text=True, check=True, timeout=8,
+    )
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[1:] == [
+        "Advisory frontend memory: checkpoint=before-typecheck current_bytes=100000 "
+        "cumulative_peak_bytes=300000 oom_kill_count=0",
+        "Advisory frontend memory: checkpoint=after-typecheck current_bytes=200000 "
+        "cumulative_peak_bytes=600000 oom_kill_count=1",
+    ]
+
+
+@pytest.mark.parametrize(("failure", "code", "last_checkpoint"), [
+    ("none", 0, "after-bundle"),
+    ("typecheck", 72, "after-typecheck"),
+    ("build:dist", 68, "after-bundle"),
+])
+@pytest.mark.parametrize("receipt_error", ["none", "return", "sigpipe"])
+def test_frontend_build_keeps_ordered_typecheck_and_bundle(
+    tmp_path, failure, code, last_checkpoint, receipt_error,
+) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    start = source.index("record_frontend_memory() (")
+    end = source.index("\n' --env FFMPEG_BIN", start)
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    for name, content in {"memory.current": "100\n", "memory.peak": "200\n", "memory.events": "oom_kill 1\n"}.items():
+        (cgroup / name).write_text(content, encoding="utf-8")
+    guest = source[start:end].replace("/sys/fs/cgroup", '"$FIXTURE_CGROUP"')
+    pnpm = 'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; printf "%s\\n" "$2"; test "$2" != "$FIXTURE_FAIL"; }\n'
+    write_marker = tmp_path / "receipt-write-error"
+    emit = (
+        'printf() { if test "$FIXTURE_RECEIPT_ERROR" != none && test "$#" -gt 2'
+        ' && test "$1" = "%s\\n"; then : > "$FIXTURE_WRITE_MARKER"; '
+        'if test "$FIXTURE_RECEIPT_ERROR" = sigpipe; then kill -s PIPE "$BASHPID"; fi; '
+        'return 1; fi; command printf "$@"; }\n'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-eu", "-c", emit + pnpm + guest],
+        env={
+            **os.environ,
+            "FIXTURE_CGROUP": str(cgroup),
+            "FIXTURE_FAIL": failure,
+            "FIXTURE_RECEIPT_ERROR": receipt_error,
+            "FIXTURE_WRITE_MARKER": str(write_marker),
+        },
+        capture_output=True, text=True, check=False, timeout=8,
+    )
+    lines = result.stdout.splitlines()
+    expected = ["typecheck"] if failure == "typecheck" else ["typecheck", "build:dist"]
+    assert result.returncode == code, result.stderr
+    assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
+    assert lines[:len(expected)] == expected
+    assert write_marker.is_file() == (receipt_error != "none")
+    if receipt_error != "none":
+        assert lines == expected
+        return
+    assert lines[len(expected)] == "NCC_FRONTEND_MEMORY before-typecheck 100 200 1"
+    assert lines[-1] == f"NCC_FRONTEND_MEMORY {last_checkpoint} 100 200 1"
 
 
 def test_app_mode_prepare_build_step_parses_as_bash() -> None:

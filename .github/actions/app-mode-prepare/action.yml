@@ -274,6 +274,7 @@ runs:
             build:69) stage=metadata-handoff ;;
             fetch:70) stage=online-policy-verification ;;
             build:71) stage=verification-seal ;;
+            build:72) stage=frontend-typecheck ;;
             *) stage=container-start-or-exit ;;
           esac
           category="$(timeout 8 docker logs --tail 80 "$fixture" 2>&1 | LC_ALL=C awk '
@@ -314,6 +315,22 @@ runs:
           esac
           printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s daemon_error=%s attach_stderr=%s\n' \
             "$phase" "$stage" "$attach" "$running" "$exit_code" "$oom" "$category" "$daemon" "$stderr" >&2
+          if [[ "$stage" == frontend-typecheck || "$stage" == frontend-build ]]; then
+            timeout 8 docker logs --tail 80 "$fixture" 2>&1 | LC_ALL=C awk '
+              function decimal(field) { return field ~ /^[0-9]+$/ && length(field) <= 20 }
+              $1 == "NCC_FRONTEND_MEMORY" && NF == 5 && decimal($3) && decimal($4) && decimal($5) {
+                if ($2 == "before-typecheck") slot = 1;
+                else if ($2 == "after-typecheck") slot = 2;
+                else if ($2 == "after-bundle") slot = 3;
+                else next;
+                checkpoints[slot] = $2; current[slot] = $3; peak[slot] = $4; kills[slot] = $5;
+              }
+              END {
+                for (i = 1; i <= 3; i++) if (i in checkpoints)
+                  printf "Advisory frontend memory: checkpoint=%s current_bytes=%s cumulative_peak_bytes=%s oom_kill_count=%s\n",
+                    checkpoints[i], current[i], peak[i], kills[i];
+              }' >&2 || true
+          fi
         }
         run_sandbox() {
           local phase="$1" network="$2" writable="$3" program="$4"
@@ -540,7 +557,34 @@ runs:
           pnpm install --offline --frozen-lockfile --no-trust-lockfile --store-dir /output/store             --cache-dir /output/pnpm-cache --registry=https://registry.npmjs.org/ || exit 66
           pnpm exec vitest run src/components/builder/useLoaderDropIndicator.test.ts \
             src/platform/workflowErrors/missingMedia/missingMediaScan.test.ts || exit 67
-          pnpm build || exit 68
+          record_frontend_memory() (
+            checkpoint="$1"
+            cgroup="$2"
+            case "$checkpoint" in before-typecheck|after-typecheck|after-bundle) ;; *) return 0 ;; esac
+            [ -r "$cgroup/memory.current" ] && [ -r "$cgroup/memory.peak" ] &&
+              [ -r "$cgroup/memory.events" ] || return 0
+            IFS= read -r current < "$cgroup/memory.current" || return 0
+            IFS= read -r peak < "$cgroup/memory.peak" || return 0
+            kills="$(LC_ALL=C awk "\$1 == \"oom_kill\" { print \$2 }" "$cgroup/memory.events")" || return 0
+            for value in "$current" "$peak" "$kills"; do
+              case "$value" in ""|*[!0-9]*) return 0 ;; esac
+              [ "${#value}" -le 20 ] || return 0
+            done
+            printf "NCC_FRONTEND_MEMORY %s %s %s %s\n" "$checkpoint" "$current" "$peak" "$kills"
+          )
+          before_typecheck="$(record_frontend_memory before-typecheck /sys/fs/cgroup)" || before_typecheck=""
+          typecheck_exit=0
+          pnpm run typecheck || typecheck_exit=$?
+          after_typecheck="$(record_frontend_memory after-typecheck /sys/fs/cgroup)" || after_typecheck=""
+          if [ "$typecheck_exit" -ne 0 ]; then
+            (printf "%s\n" "$before_typecheck" "$after_typecheck") || :
+            exit 72
+          fi
+          vite_exit=0
+          pnpm run build:dist || vite_exit=$?
+          after_bundle="$(record_frontend_memory after-bundle /sys/fs/cgroup)" || after_bundle=""
+          (printf "%s\n" "$before_typecheck" "$after_typecheck" "$after_bundle") || :
+          [ "$vite_exit" -eq 0 ] || exit 68
         ' --env FFMPEG_BIN=/toolchain/ffmpeg/bin/ffmpeg \
           --env "FRONTEND_LOCK_BLOB=$FRONTEND_LOCK_BLOB" --env "FRONTEND_WORKSPACE_BLOB=$FRONTEND_WORKSPACE_BLOB" \
           --env "MEMO_OWNER=$memo_owner" --env "MANIFEST_DIGEST=$manifest_digest" --env "POLICY_DIGEST=$policy_digest" \
@@ -570,7 +614,7 @@ runs:
         jq -n --arg commit "$FRONTEND_COMMIT" --arg tree "$FRONTEND_TREE" \
           --arg patch "$FRONTEND_PATCH_SHA" --arg lock "$FRONTEND_LOCK_BLOB" --arg workspace "$FRONTEND_WORKSPACE_BLOB" --arg ffmpeg "$FRONTEND_FFMPEG_SHA" \
           '{upstream:"Comfy-Org/ComfyUI_frontend",commit:$commit,tree:$tree,patch_sha256:$patch,
-            lock_blob:$lock,workspace_blob:$workspace,ffmpeg_sha256:$ffmpeg,node:"26.8.2",pnpm:"12.23.0",command:"pnpm build",
+            lock_blob:$lock,workspace_blob:$workspace,ffmpeg_sha256:$ffmpeg,node:"26.8.2",pnpm:"12.23.0",command:"pnpm run typecheck && pnpm run build:dist",
             distribution:"localhost",production_config:true,minification:true}' > "$packet/frontend/provenance.json"
         (
           cd "$packet/frontend"
