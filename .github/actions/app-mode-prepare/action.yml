@@ -254,8 +254,66 @@ runs:
           # its own status even if the producer sends more than 16 KiB.
           { head -c 16384; cat >/dev/null; } | classify_start_error
         }
+        stock_typecheck_rss() {
+          # Consume Docker's process table privately. Match the locked compiler
+          # under the signed wrapper and emit only its sampled RSS in KiB.
+          LC_ALL=C awk '
+            NR == 1 { valid = ($1 == "PID" && $2 == "PPID" && $3 == "RSS" && $4 == "COMMAND"); next }
+            valid && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && length($3) <= 9 {
+              if (($4 == "/toolchain/node/bin/node" || $4 == "node") &&
+                  $0 ~ /[[:space:]](\.\/|\/output\/frontend\/)?scripts\/vue-tsc-native\.ts --noEmit[[:space:]]*$/)
+                wrapper[$1] = 1;
+              if (NF == 7 && $4 == "/toolchain/node/bin/node" &&
+                  $5 ~ /^\/output\/frontend\/node_modules\/\.pnpm\/vue-tsc@3\.3\.11(_[^/]*)?\/node_modules\/vue-tsc\/bin\/vue-tsc\.js$/ &&
+                  $6 == "-b" && $7 == "/output/frontend/tsconfig.packages.json")
+                stock[$1] = $3 + 0;
+              parent[$1] = $2;
+            }
+            END {
+              if (!valid) exit 1;
+              for (pid in stock)
+                if (parent[pid] in wrapper && stock[pid] > peak) peak = stock[pid];
+              printf "%d\n", peak;
+            }'
+        }
+        sample_stock_typecheck() {
+          local id="$1" status_file="$2" deadline="$3" sample peak=0
+          local end=$(( SECONDS + deadline ))
+          while (( SECONDS < end )) && [[ ! -s "$status_file" ]]; do
+            if sample="$(timeout --kill-after=1 1 docker top "$id" -ww -o pid,ppid,rss,args 2>/dev/null |
+                         head -c 262144 | stock_typecheck_rss 2>/dev/null)" &&
+               [[ "$sample" =~ ^[0-9]{1,9}$ ]] &&
+               (( 10#$sample > peak )); then
+              peak="$(( 10#$sample ))"
+            fi
+            [[ -s "$status_file" ]] || sleep 1
+          done
+          printf '%s\n' "$peak"
+        }
+        native_typecheck_marker() {
+          # Match the pinned bridge stderr banner after this typecheck starts.
+          # This output is guest advisory, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+          LC_ALL=C awk '
+            $0 == "NCC_FRONTEND_TYPECHECK_BEGIN" { begins++; next }
+            $0 == "NCC_FRONTEND_TYPECHECK_END" { ends++; next }
+            begins == 1 && !ends && $0 == "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork" { native = 1 }
+            END { if (begins == 1 && ends <= 1 && native) print "native-init-observed"; else print "unknown" }'
+        }
+        report_typecheck_attribution() {
+          local stock_rss="$1" observed
+          # Docker can interleave stdout and stderr out of emission order.
+          # The upstream banner and both anchors share stderr.
+          observed="$(timeout --kill-after=1 8 docker logs "$fixture" 2>&1 >/dev/null | native_typecheck_marker)" ||
+            observed=unknown
+          [[ "$stock_rss" =~ ^[1-9][0-9]{0,8}$ ]] || stock_rss=0
+          case "$observed" in
+            native-init-observed) ;;
+            *) if [[ "$stock_rss" != 0 ]]; then observed=stock-sampled; else observed=unknown; fi ;;
+          esac
+          printf 'Advisory frontend compiler: observed=%s stock_peak_sample_kib=%s\n' "$observed" "$stock_rss" >&2 || :
+        }
         report_sandbox_failure() {
-          local phase="$1" attach="$2" state="$3" daemon="$4" stderr="$5" running exit_code oom stage category
+          local phase="$1" attach="$2" state="$3" daemon="$4" stderr="$5" stock_rss="$6" running exit_code oom stage category
           if [[ "$state" =~ ^(true|false)\ ([0-9]{1,3})\ (true|false)$ ]]; then
             read -r running exit_code oom <<< "$state"
           else
@@ -317,6 +375,10 @@ runs:
           esac
           printf 'Isolated frontend failure: phase=%s stage=%s attach_exit=%s running=%s container_exit=%s oom=%s diagnostic=%s daemon_error=%s attach_stderr=%s\n' \
             "$phase" "$stage" "$attach" "$running" "$exit_code" "$oom" "$category" "$daemon" "$stderr" >&2
+          if [[ "$stage" == frontend-typecheck ||
+                ( "$phase" == build && "$stage" == container-start-or-exit && "$oom" == true ) ]]; then
+            report_typecheck_attribution "$stock_rss"
+          fi
           if [[ "$stage" == frontend-typecheck || "$stage" == frontend-build ]]; then
             timeout 8 docker logs --tail 80 "$fixture" 2>&1 | LC_ALL=C awk '
               function decimal(field) { return field ~ /^[0-9]+$/ && length(field) <= 20 }
@@ -370,9 +432,13 @@ runs:
              ([.[0].Mounts[] | select(.Type == "bind" and .RW)] |
               length == 1 and .[0].Source == $path and .[0].Destination == "/output")' >/dev/null
           # Attach stderr may contain daemon or guest text; classify it in a
-          # bounded stream. The only temporary host receipt is the status.
-          local attach state daemon stderr attach_status
+          # bounded stream. Retain only attach status and numeric sampler result.
+          local attach state daemon stderr attach_status sample_pid stock_rss=0
           attach_status="$(mktemp "$work/attach-status.XXXXXXXX")"
+          if [[ "$phase" == build ]]; then
+            sample_stock_typecheck "$fixture" "$attach_status" "$deadline" >"$attach_status.rss" &
+            sample_pid=$!
+          fi
           stderr="$(
             {
               status=0
@@ -380,6 +446,10 @@ runs:
               printf '%s\n' "$status" >"$attach_status"
             } | bounded_start_error
           )"
+          if [[ "$phase" == build ]]; then
+            if wait "$sample_pid"; then read -r stock_rss <"$attach_status.rss" || stock_rss=0; fi
+            rm -f -- "$attach_status.rss"
+          fi
           read -r attach <"$attach_status"
           rm -f -- "$attach_status"
           [[ "$attach" =~ ^[0-9]{1,3}$ ]]
@@ -388,7 +458,7 @@ runs:
           if [[ "$attach" != 0 || "$state" != 'false 0 false' ]]; then
             daemon="$(timeout 8 docker inspect --format '{{.State.Error}}' "$fixture" 2>/dev/null | bounded_start_error)" ||
               daemon=unavailable
-            report_sandbox_failure "$phase" "$attach" "$state" "$daemon" "$stderr"
+            report_sandbox_failure "$phase" "$attach" "$state" "$daemon" "$stderr" "$stock_rss"
             return 1
           fi
           retire
@@ -590,8 +660,10 @@ runs:
           )
           before_typecheck="$(record_frontend_memory before-typecheck /sys/fs/cgroup)" || before_typecheck=""
           typecheck_exit=0
+          (printf "%s\n" "NCC_FRONTEND_TYPECHECK_BEGIN" >&2) || :
           PNPM_CONFIG_NODE_OPTIONS="--no-experimental-webstorage --max-old-space-size=4096" \
             pnpm run typecheck || typecheck_exit=$?
+          (printf "%s\n" "NCC_FRONTEND_TYPECHECK_END" >&2) || :
           after_typecheck="$(record_frontend_memory after-typecheck /sys/fs/cgroup)" || after_typecheck=""
           if [ "$typecheck_exit" -ne 0 ]; then
             (printf "%s\n" "$before_typecheck" "$after_typecheck") || :

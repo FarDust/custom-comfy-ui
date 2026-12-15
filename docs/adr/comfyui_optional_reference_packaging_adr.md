@@ -283,6 +283,24 @@ are advisory.
 A process can emit a matching marker, and a whole-container OOM can leave
 none. Use Docker's OOM state as the primary evidence of a cgroup kill.
 
+When typecheck fails, distinguish evidence about its two compilers before
+changing another memory setting. The pinned wrapper finishes the stock
+workspace declaration build before starting the native bridge. The host
+samples the owned build container's process table at most once per second
+within the sandbox deadline. It retains only the largest observed RSS of the
+stock compiler under that wrapper. The host also checks for the bridge's
+exact initialization banner inside the guest's stderr typecheck boundaries.
+Keep the banner and both anchors on stderr and discard stdout in this
+classifier. Docker can return the two streams out of emission order.
+It reports a fixed observation and an RSS sample in KiB. `stock-sampled`
+establishes that the stock compiler ran and `native-init-observed` indicates
+that the bridge likely initialized. Both are advisory: an incomplete sample
+or rolling log can leave `unknown`, a sample cannot identify the killed
+process, and a banner cannot measure the V8 and Go heaps separately. No
+process arguments or guest log text appear in this receipt.
+
+[Docker process table reference](https://docs.docker.com/reference/cli/docker/container/top/).
+
 Scope a 4 GiB V8 old-space limit to the original typecheck command. The
 upstream workspace default is 8 GiB, beyond the sandbox's 6 GiB total.
 A scoped pnpm setting takes precedence over that workspace default while

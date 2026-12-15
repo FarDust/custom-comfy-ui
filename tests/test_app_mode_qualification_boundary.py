@@ -165,11 +165,11 @@ def test_sandbox_failure_reports_only_typed_docker_state_and_fixed_categories(
     if bash is None:
         pytest.skip("Bash workflow interpreter unavailable")
     source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
-    function = source[source.index("report_sandbox_failure() {"):source.index("run_sandbox() {")]
+    function = source[source.index("stock_typecheck_rss() {"):source.index("run_sandbox() {")]
     program = (
         function
         + 'timeout() { printf "%s\\n" "$GUEST_TEXT" "::error::untrusted-workflow-command" "fixture-sensitive"; }\n'
-        + 'fixture=owned; report_sandbox_failure "$1" 1 "$2" mount oci-launch\n'
+        + 'fixture=owned; report_sandbox_failure "$1" 1 "$2" mount oci-launch 0\n'
     )
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-c", program, "sandbox-diagnostic-test", phase, state],
@@ -482,7 +482,7 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
     if bash is None:
         pytest.skip("Bash workflow interpreter unavailable")
     source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
-    function = source[source.index("report_sandbox_failure() {"):source.index("run_sandbox() {")]
+    function = source[source.index("stock_typecheck_rss() {"):source.index("run_sandbox() {")]
     lines = "\n".join([
         "NCC_FRONTEND_MEMORY after-typecheck 150000 500000 0 110000 30000 4000",
         "NCC_FRONTEND_MEMORY after-typecheck 200000 600000 1 150000 40000 5000",
@@ -495,11 +495,12 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-c", function
          + 'timeout() { printf "%s\\n" "$GUEST_TEXT"; }\n'
-         + 'fixture=owned; report_sandbox_failure build 72 "false 72 true" none none'],
+         + 'fixture=owned; report_sandbox_failure build 72 "false 72 true" none none 0'],
         env={**os.environ, "GUEST_TEXT": lines}, capture_output=True, text=True, check=True, timeout=8,
     )
     assert result.stdout == ""
     assert result.stderr.splitlines()[1:] == [
+        "Advisory frontend compiler: observed=unknown stock_peak_sample_kib=0",
         "Advisory frontend memory: checkpoint=before-typecheck current_bytes=100000 "
         "cumulative_peak_bytes=300000 oom_kill_count=0 anon_bytes=70000 file_bytes=20000 shmem_bytes=1000",
         "Advisory frontend memory: checkpoint=after-typecheck current_bytes=200000 "
@@ -507,12 +508,90 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("stderr_lines", "stdout_lines", "sample", "logs_status", "observation", "rss"),
+    [
+        ("", "", "0", 0, "unknown", 0),
+        ("banner", "", "125531", 0, "stock-sampled", 125531),
+        ("begin,banner", "", "125531", 0, "native-init-observed", 125531),
+        ("begin,banner", "", "0", 1, "unknown", 0),
+        ("banner,begin", "", "0", 0, "unknown", 0),
+        ("begin,end,banner", "", "0", 0, "unknown", 0),
+        ("begin,begin,banner", "", "malformed ::error::", 0, "unknown", 0),
+        ("banner", "begin,end", "0", 0, "unknown", 0),
+        ("begin,end", "banner", "0", 0, "unknown", 0),
+    ],
+)
+def test_typecheck_attribution_reports_only_validated_advisory_fields(
+    stderr_lines, stdout_lines, sample, logs_status, observation, rss,
+) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    function = source[source.index("stock_typecheck_rss() {"):source.index("report_sandbox_failure() {")]
+    markers = {
+        "begin": "NCC_FRONTEND_TYPECHECK_BEGIN",
+        "end": "NCC_FRONTEND_TYPECHECK_END",
+        "banner": "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork",
+    }
+    stderr = "\n".join(markers[item] for item in stderr_lines.split(",") if item)
+    stdout = "\n".join(markers[item] for item in stdout_lines.split(",") if item)
+    program = (
+        function
+        + 'timeout() { printf "%s\\n" "$GUEST_STDOUT"; '
+          'printf "%s\\n" "$GUEST_STDERR" "::error::sensitive" >&2; return "$LOGS_STATUS"; }\n'
+        + 'fixture=owned; report_typecheck_attribution "$1"'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-euo", "pipefail", "-c", program, "attribution", sample],
+        env={**os.environ, "GUEST_STDERR": stderr, "GUEST_STDOUT": stdout, "LOGS_STATUS": str(logs_status)},
+        capture_output=True, check=True, encoding="utf-8", timeout=8,
+    )
+    assert result.stdout == ""
+    assert result.stderr == f"Advisory frontend compiler: observed={observation} stock_peak_sample_kib={rss}\n"
+
+
+@pytest.mark.parametrize(("mode", "rss"), [("valid", 125531), ("failed", 0), ("unrelated", 0), ("malformed", 0)])
+def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    function = source[source.index("stock_typecheck_rss() {"):source.index("native_typecheck_marker() {")]
+    package = "vue-tsc@3.3.11_typescript@6.0.3"
+    stock = f"/output/frontend/node_modules/.pnpm/{package}/node_modules/vue-tsc/bin/vue-tsc.js"
+    node = "/toolchain/node/bin/node"
+    parent = 21 if mode == "unrelated" else 20
+    header = "PID PPID RSS COMMAND" if mode != "malformed" else "unexpected header"
+    snapshot = "\n".join([
+        header,
+        f"22 {parent} 125531 {node} {stock} -b /output/frontend/tsconfig.packages.json",
+        f"20 19 31313 {node} --import /private/path /output/frontend/scripts/vue-tsc-native.ts --noEmit",
+        "23 20 999999 unexpected ::error::untrusted",
+    ])
+    program = (
+        function
+        + 'timeout() { test "$*" = "--kill-after=1 1 docker top owned -ww -o pid,ppid,rss,args" || return 92; '
+          'printf "%s\\n" "$SNAPSHOT"; test "$MODE" != "failed"; }\n'
+        + 'sleep() { printf "done\\n" > "$STATUS"; }\n'
+        + 'sample_stock_typecheck owned "$STATUS" 2'
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-euo", "pipefail", "-c", program],
+        env={**os.environ, "SNAPSHOT": snapshot, "MODE": mode, "STATUS": str(tmp_path / "status")},
+        capture_output=True, check=True, text=True, timeout=8,
+    )
+    assert result.stdout == f"{rss}\n"
+    assert result.stderr == ""
+
+
 @pytest.mark.parametrize(("failure", "code", "last_checkpoint"), [
     ("none", 0, "after-bundle"),
     ("typecheck", 72, "after-typecheck"),
     ("build:dist", 68, "after-bundle"),
 ])
-@pytest.mark.parametrize("receipt_error", ["none", "return", "sigpipe"])
+@pytest.mark.parametrize("receipt_error", ["none", "return", "sigpipe", "anchor-return", "anchor-sigpipe"])
 def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     tmp_path, failure, code, last_checkpoint, receipt_error,
 ) -> None:
@@ -531,7 +610,7 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         "memory.stat": "anon 70\nfile 20\nshmem 5\n",
     }
     for name, content in files.items():
-        (cgroup / name).write_text(content, encoding="utf-8")
+        (cgroup / name).write_text(content, encoding="utf-8", newline="\n")
     guest = source[start:end].replace("/sys/fs/cgroup", '"$FIXTURE_CGROUP"')
     pnpm = (
         'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; '
@@ -541,9 +620,11 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     )
     write_marker = tmp_path / "receipt-write-error"
     emit = (
-        'printf() { if test "$FIXTURE_RECEIPT_ERROR" != none && test "$#" -gt 2'
-        ' && test "$1" = "%s\\n"; then : > "$FIXTURE_WRITE_MARKER"; '
-        'if test "$FIXTURE_RECEIPT_ERROR" = sigpipe; then kill -s PIPE "$BASHPID"; fi; '
+        'printf() { if { test "$#" -gt 2 && test "$1" = "%s\\n" '
+        '&& { test "$FIXTURE_RECEIPT_ERROR" = return || test "$FIXTURE_RECEIPT_ERROR" = sigpipe; }; } '
+        '|| { test "$#" -eq 2 && [[ "$2" == NCC_FRONTEND_TYPECHECK_* ]] '
+        '&& [[ "$FIXTURE_RECEIPT_ERROR" == anchor-* ]]; }; then : > "$FIXTURE_WRITE_MARKER"; '
+        'if [[ "$FIXTURE_RECEIPT_ERROR" == *sigpipe ]]; then kill -s PIPE "$BASHPID"; fi; '
         'return 1; fi; command printf "$@"; }\n'
     )
     result = subprocess.run(
@@ -560,8 +641,14 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         capture_output=True, text=True, check=False, timeout=8,
     )
     lines = result.stdout.splitlines()
-    expected = ["typecheck"] if failure == "typecheck" else ["typecheck", "build:dist"]
+    expected = ["typecheck"]
+    if failure != "typecheck":
+        expected.append("build:dist")
     assert result.returncode == code, result.stderr
+    anchors = [line for line in result.stderr.splitlines() if line.startswith("NCC_FRONTEND_TYPECHECK_")]
+    assert anchors == ([] if receipt_error.startswith("anchor-") else [
+        "NCC_FRONTEND_TYPECHECK_BEGIN", "NCC_FRONTEND_TYPECHECK_END",
+    ])
     assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
     config_log = (tmp_path / "config.log").read_text(encoding="utf-8").splitlines()
     expected_config = ["typecheck=--no-experimental-webstorage --max-old-space-size=4096"]
@@ -570,7 +657,7 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     assert config_log == expected_config
     assert lines[:len(expected)] == expected
     assert write_marker.is_file() == (receipt_error != "none")
-    if receipt_error != "none":
+    if receipt_error in {"return", "sigpipe"}:
         assert lines == expected
         return
     assert lines[len(expected)] == "NCC_FRONTEND_MEMORY before-typecheck 100 200 1 70 20 5"
