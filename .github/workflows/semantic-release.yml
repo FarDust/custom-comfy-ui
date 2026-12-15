@@ -78,7 +78,7 @@ jobs:
           enable-cache: true
 
       - name: Run image and workflow contract tests
-        run: uv run --python 3.12 --with pytest --with pyyaml --with httpx --with pydantic --with pydantic-settings --with typer --with rich pytest -q tests
+        run: uv run --python 3.12 --with pytest --with pyyaml --with httpx --with pydantic --with pydantic-settings --with typer --with rich python -m pytest -q tests
 
       - name: Run inpaint-run tests
         working-directory: tools/inpaint-run
@@ -127,6 +127,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read
     strategy:
       fail-fast: true
       matrix:

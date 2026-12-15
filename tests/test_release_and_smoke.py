@@ -167,6 +167,14 @@ def test_build_release_notes_verifies_commit_sha_count_and_digest(tmp_path: Path
         "full_image_by_digest": f"us-central1-docker.pkg.dev/landing-fardust/public-docker/comfyui@{digest}",
         "all_tags": "us-central1-docker.pkg.dev/landing-fardust/public-docker/comfyui:1.4.0",
         "commit_sha": commit,
+        "app_mode": {
+            "image_config": "sha256:" + "d" * 64,
+            "frontend_manifest_sha256": "e" * 64,
+            "carrier_manifest": "sha256:" + "1" * 64,
+            "qualification_receipt": "sha256:" + "2" * 64,
+            "cpu": True,
+            "chromium": True,
+        },
     }
     (tmp_path / "build-metadata-comfyui-1.4.0.json").write_text(json.dumps(meta), encoding="utf-8")
 
@@ -181,6 +189,28 @@ def test_build_release_notes_verifies_commit_sha_count_and_digest(tmp_path: Path
     )
     assert f"docker pull us-central1-docker.pkg.dev/landing-fardust/public-docker/comfyui@{digest}" in notes
     assert release_verify.EXPECTED_AGENT_PRIMARY_FPR in notes
+    assert meta["app_mode"]["image_config"] in notes
+    assert meta["app_mode"]["frontend_manifest_sha256"] in notes
+
+    second = tmp_path / "build-metadata-comfyui-cuda12.8-cudnn9-runtime-1.4.0.json"
+    second_meta = {**meta, "image_name": "comfyui-cuda12.8-cudnn9-runtime"}
+    for damage, expectation in (
+        ({"chromium": False}, "CPU and Chromium must both pass"),
+        ({"frontend_manifest_sha256": "f" * 64}, "frontend manifest differs"),
+    ):
+        second_meta["app_mode"] = {**meta["app_mode"], **damage}
+        second.write_text(json.dumps(second_meta), encoding="utf-8")
+        with pytest.raises(RuntimeError, match=expectation):
+            release_verify.build_release_notes(
+                metadata_dir=tmp_path,
+                expected_tag="v1.4.0",
+                expected_version="1.4.0",
+                expected_commit_sha=commit,
+                expected_tag_sha=tag_sha,
+                expected_count=2,
+                signer_fpr=release_verify.EXPECTED_AGENT_PRIMARY_FPR,
+            )
+    second.unlink()
 
     # Wrong expected count fails
     with pytest.raises(RuntimeError, match="Expected 2"):
@@ -464,3 +494,17 @@ def test_smoke_gallery_is_absent_in_the_default_image(asset_status, extension_pa
         else:
             with pytest.raises(RuntimeError, match=error):
                 smoke.verify_gallery_default_dark(client, "http://example.invalid")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_smoke_default_app_mode_does_not_register_optional_nodes(enabled: bool) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json={name: {}} if enabled else {})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        if enabled:
+            with pytest.raises(RuntimeError, match="must leave App Mode node"):
+                smoke.verify_app_mode_default_dark(client, "http://example.invalid")
+        else:
+            smoke.verify_app_mode_default_dark(client, "http://example.invalid")

@@ -1,0 +1,4 @@
+# App Mode nodes are discovered only when this file is explicitly selected.
+fardust_app_mode:
+  base_path: /opt/comfy-app-mode
+  custom_nodes: custom_nodes

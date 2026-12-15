@@ -11,7 +11,7 @@ FROM scratch AS output-gallery-assets
 COPY --from=output-gallery-web /build/output-gallery/comfy_extension/web/ /
 
 # Pinned Python 3.12 + PyTorch 2.10.0 CUDA 12.8 / cuDNN 9 base; as decided in docs/adr/comfyui_python312_cuda128_image_adr.md
-FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca
+FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca AS stock
 
 ARG COMFYUI_TAG=v0.48.0
 ARG COMFYUI_COMMIT=96489a738aa2b10cf8505d63348543d5d9e0595a
@@ -101,3 +101,27 @@ ENV COMFY_OUTPUT_GALLERY_ENABLED=false \
     CLI_ARGS=""
 
 ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860", "--enable-manager"]
+
+# The named local build context replaces this empty stage in canonical CI.
+FROM scratch AS app-mode-packet
+FROM stock AS app-mode-enabled
+
+ENV COMFYUI_APP_MODE_ENABLED=false
+ARG FRONTEND_MANIFEST_SHA256
+LABEL io.fardust.comfyui.frontend-base="bbd4f88a9dd8e0f91d7b027d3f44b578b170e560" \
+      io.fardust.comfyui.frontend-tree="87f441fac51ef8520e7231b0701d43713f6a083e" \
+      io.fardust.comfyui.frontend-manifest-sha256="$FRONTEND_MANIFEST_SHA256"
+
+COPY --from=app-mode-packet /frontend/ /opt/comfy-app-mode/
+COPY --from=app-mode-packet /nodes/optional_reference.py /opt/comfy-app-mode/custom_nodes/fardust_optional_reference_image/__init__.py
+COPY --from=app-mode-packet /nodes/protected_mask.py /opt/comfy-app-mode/custom_nodes/fardust_protected_mask/__init__.py
+COPY images/app-mode/extra_model_paths.yaml /opt/comfy-app-mode/extra_model_paths.yaml
+COPY images/app-mode/launch.py /opt/comfy-app-mode/launch.py
+RUN --network=none --mount=type=bind,source=images/app-mode/verify_packet.py,target=/tmp/verify_app_mode_packet.py \
+    test "$(git -C /stable-diffusion rev-parse HEAD)" = 96489a738aa2b10cf8505d63348543d5d9e0595a && \
+    python /tmp/verify_app_mode_packet.py /opt/comfy-app-mode "$FRONTEND_MANIFEST_SHA256"
+
+ENTRYPOINT ["python", "-u", "/opt/comfy-app-mode/launch.py"]
+
+# Preserve the default target for direct stock builds.
+FROM stock AS standard

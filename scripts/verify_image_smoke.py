@@ -96,6 +96,7 @@ NODE_CLASS_MAPPINGS = {}
 
 
 class SmokeSettings(BaseSettings):
+    verify_app_mode_dark: bool = False
     model_config = SettingsConfigDict(env_prefix="COMFYUI_SMOKE_")
 
     startup_timeout_s: float = Field(default=90.0, gt=0)
@@ -305,6 +306,19 @@ def verify_gallery_default_dark(client: httpx.Client, base_url: str) -> None:
         raise RuntimeError("Default image must omit the gallery from the native extension listing")
 
 
+def verify_app_mode_default_dark(client: httpx.Client, base_url: str) -> None:
+    for node_id in ("FarDustOptionalReferenceImage", "FarDustProtectedMaskHasPixels"):
+        response = client.get(f"{base_url}/object_info/{node_id}")
+        if response.status_code != 200:
+            raise RuntimeError(f"Default App Mode discovery check for {node_id} got HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise RuntimeError(f"Default App Mode discovery check for {node_id} returned invalid JSON") from error
+        if data != {}:
+            raise RuntimeError(f"Default image must leave App Mode node {node_id} disabled")
+
+
 def verify_gallery_packaging(image: str, timeout: float) -> dict[str, object]:
     probe = (
         Path(__file__).resolve().parents[1]
@@ -447,6 +461,8 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 native_nodes = verify_native_node_schemas(client, base_url)
                                 verify_hayden_api(client, base_url)
                                 verify_gallery_default_dark(client, base_url)
+                                if cfg.verify_app_mode_dark:
+                                    verify_app_mode_default_dark(client, base_url)
                                 wan_nodes = verify_registered_node_schemas(
                                     client, base_url, dict.fromkeys(WAN_REQUIRED_NODE_IDS, ())
                                 )
@@ -515,8 +531,9 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
 def main(
     image: str = typer.Argument(..., help="Local Docker image tag to verify"),
     qualify_protected_mask: Annotated[bool, typer.Option("--qualify-protected-mask")] = False,
+    verify_app_mode_dark: Annotated[bool, typer.Option("--verify-app-mode-dark")] = False,
 ) -> None:
-    cfg = SmokeSettings()
+    cfg = SmokeSettings(verify_app_mode_dark=verify_app_mode_dark)
     console.print(f"[bold]Verifying static runtime contract for[/bold] {image}")
     static_info = verify_static_runtime(image, timeout=cfg.command_timeout_s)
     console.print(f"[green]Static runtime verified:[/green] {static_info}")
