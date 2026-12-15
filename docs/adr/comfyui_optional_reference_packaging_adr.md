@@ -228,6 +228,22 @@ this failure on both Ubuntu runners before the shell executed. Only fixed
 diagnostic categories leave the frontend containers.
 [Local logger configuration in Docker Engine 29.4.2](https://github.com/moby/moby/blob/d3298094ac5111e5d67517a252d291d27543e408/daemon/logger/local/config.go).
 
+Report image inspection, container creation and container inspection failures
+before a startup receipt exists. Keep the 12-second create and 8-second inspect
+limits. Report the command's exit and fixed Docker stderr layers without raw
+daemon output. A timeout with no classified layer identifies only the phase.
+The hosted Ubuntu 26.04 failure after a successful image pull did not provide a
+detached receipt, so the daemon cause remained unresolved.
+
+Assign each detached and attached probe a name derived from the private
+job scratch directory. If Docker times out before returning an ID, check for
+that exact name and the expected owner label before removal by ID. When an ID
+is known, verify its name and label before removal. Keep the three-second
+limits on lookup, removal and absence checks. A missing record after a
+timeout is `not-observed` at cleanup time. A foreign, ambiguous or unreachable
+record is `unverified` and the probe does not remove it. These receipts
+preserve the original probe failure.
+
 ### Offline dependency installation
 
 Use pnpm's content-addressed and virtual stores together. Fetch receives only

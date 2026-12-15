@@ -13,6 +13,7 @@ runs:
         export DOCKER_CONFIG="$work/toolchain-docker"
         toolchain=mcr.microsoft.com/playwright@sha256:bc6ab0d6d44ff4826e4cb8c1e6d801e185bfc42bb0753f8e2a30efc70db054c7
         owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        [[ "$owner" =~ ^[0-9]+-[0-9]+$ && "${work##*/}" =~ ^comfy-app-mode\.[A-Za-z0-9]{8}$ ]]
         uid="$(id -u)"
         gid="$(id -g)"
         [[ "$uid" != 0 ]]
@@ -28,25 +29,45 @@ runs:
         [[ "$engine" =~ ^[0-9]+\.[0-9]+\.[0-9]+/[0-9a-f]{7,40}$ ]]
         printf 'Runner Docker server: %s\n' "$engine"
         probe_command 150 docker pull --platform linux/amd64 "$toolchain"
-        probe_command 8 docker image inspect "$toolchain" 2>/dev/null | jq -e --arg ref "$toolchain"           'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
-           (.[0].RepoDigests | index($ref) != null) and (.[0].Config.Volumes // {}) == {}' >/dev/null
         probe="$work/docker-probe"
         mkdir -p "$probe/toolchain/node/bin" "$probe/input" "$probe/output"
         printf '%s\n' '#!/bin/sh' 'exit 0' >"$probe/toolchain/node/bin/node"
         chmod 700 "$probe/toolchain/node/bin/node"
         printf '%s\n' 'synthetic startup probe; never parsed' >"$probe/input/pnpm-lock.yaml"
         fixture=
+        fixture_name=
         retire() {
-          [[ -n "$fixture" ]] || return 0
-          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]] || return 1
-          [[ "$(timeout --kill-after=1 3 docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}}' "$fixture" 2>/dev/null)" == "$owner" ]] || return 1
-          timeout --kill-after=1 3 docker rm --force "$fixture" >/dev/null 2>&1 || return 1
-          local remaining
-          remaining="$(timeout --kill-after=1 3 docker ps -aq --filter "id=$fixture" 2>/dev/null)" || return 1
-          [[ -z "$remaining" ]] || return 1
+          [[ -n "$fixture_name" ]] || return 0
+          [[ "$fixture_name" =~ ^comfy-app-probe-[A-Za-z0-9]{8}-(detached|attached)$ ]] || return 1
+          local candidate id name label remaining selector="name=^/$fixture_name$"
+          [[ -z "$fixture" ]] || selector="id=$fixture"
+          candidate="$(timeout --kill-after=1 3 docker ps -a --no-trunc --filter "$selector" \
+            --format '{{.ID}} {{.Names}} {{.Label "io.fardust.comfyui.qa"}}' 2>/dev/null)" || return 1
+          if [[ -z "$candidate" ]]; then
+            [[ -z "$fixture" ]] || return 1
+            printf 'Docker startup cleanup: outcome=not-observed\n' >&2 || :
+          else
+            read -r id name label <<< "$candidate"
+            [[ "$id" =~ ^[0-9a-f]{64}$ && "$name" == "$fixture_name" && "$label" == "$owner" &&
+               "$candidate" == "$id $name $label" && ( -z "$fixture" || "$fixture" == "$id" ) ]] || return 1
+            timeout --kill-after=1 3 docker rm --force "$id" >/dev/null 2>&1 || return 1
+            remaining="$(timeout --kill-after=1 3 docker ps -aq --filter "id=$id" 2>/dev/null)" || return 1
+            [[ -z "$remaining" ]] || return 1
+            printf 'Docker startup cleanup: outcome=retired\n' >&2 || :
+          fi
           fixture=
+          fixture_name=
         }
-        trap 'status=$?; trap - EXIT; retire || status=1; exit "$status"' EXIT
+        settle_probe() {
+          local status=$?
+          trap - EXIT
+          if ! retire; then
+            printf 'Docker startup cleanup: outcome=unverified\n' >&2 || :
+            [[ "$status" != 0 ]] || status=1
+          fi
+          exit "$status"
+        }
+        trap settle_probe EXIT
         startup_layers() {
           # Emit fixed layer/cause markers in a fixed order, without matching or
           # printing arbitrary substrings. Drain bytes beyond the 16 KiB sample.
@@ -81,11 +102,40 @@ runs:
               print out == "" ? "unknown" : substr(out, 1, length(out) - 1);
             }'
         }
+        probe_pre_receipt() {
+          local mode="$1" phase="$2" limit="$3" status layers
+          shift 3
+          # Keep command stdout for the existing validators and classify only
+          # stderr. The side channel contains one status, never daemon text.
+          {
+            layers="$(
+              {
+                status=0
+                probe_command "$limit" "$@" 2>&1 >&3 || status=$?
+                { printf '%s\n' "$status" >"$probe/pre-receipt-status"; } 2>/dev/null
+              } | startup_layers
+            )" || layers=unavailable
+          } 3>&1
+          { read -r status <"$probe/pre-receipt-status"; } 2>/dev/null || status=
+          rm -f -- "$probe/pre-receipt-status" 2>/dev/null || status=
+          if [[ ! "$status" =~ ^(0|[1-9][0-9]{0,2})$ || "$status" -gt 255 ]]; then
+            printf 'Docker startup pre-receipt: mode=%s phase=%s exit=unknown stderr_layers=unavailable\n' \
+              "$mode" "$phase" >&2 || :
+            return 1
+          fi
+          if [[ "$status" != 0 ]]; then
+            printf 'Docker startup pre-receipt: mode=%s phase=%s exit=%s stderr_layers=%s\n' \
+              "$mode" "$phase" "$status" "$layers" >&2 || :
+          fi
+          return "$status"
+        }
         probe_start() {
-          local mode="$1" start_code wait_code=not-run started exit_code oom daemon stderr raw
+          local mode="$1" start_code wait_code=not-run started exit_code oom daemon stderr raw created inspected
           local args=()
           if [[ "$mode" == attached ]]; then args=(--attach); fi
-          fixture="$(probe_command 12 docker create --pull=never --network bridge --read-only --cgroupns private --no-healthcheck \
+          fixture_name="comfy-app-probe-${work##*.}-$mode"
+          created="$(probe_pre_receipt "$mode" create 12 docker create --name "$fixture_name" \
+            --pull=never --network bridge --read-only --cgroupns private --no-healthcheck \
             --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
             --cpus 2 --memory 6g --memory-swap 6g --pids-limit 512 \
             --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
@@ -98,9 +148,14 @@ runs:
             --env DISTRIBUTION=localhost --env USE_PROD_CONFIG=true --env ENABLE_MINIFY=true \
             --env FRONTEND_COMMIT_HASH=bbd4f88a9dd8e0f91d7b027d3f44b578b170e560 \
             --entrypoint /bin/sh "$toolchain" -eu -c \
-            'test -x /toolchain/node/bin/node && test -r /input/pnpm-lock.yaml && test -w /output || exit 60' 2>/dev/null)"
-          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
-          probe_command 8 docker inspect "$fixture" 2>/dev/null | jq -e --arg root "$probe" --arg user "$uid:$gid" '
+            'test -x /toolchain/node/bin/node && test -r /input/pnpm-lock.yaml && test -w /output || exit 60')"
+          [[ "$created" =~ ^[0-9a-f]{64}$ ]] || {
+            printf 'Docker startup pre-receipt: mode=%s phase=create-result exit=1 stderr_layers=unavailable\n' "$mode" >&2
+            return 1
+          }
+          fixture="$created"
+          inspected="$(probe_pre_receipt "$mode" container-inspect 8 docker inspect "$fixture")"
+          if ! jq -e --arg root "$probe" --arg user "$uid:$gid" '
             length == 1 and .[0].Config.User == $user and .[0].HostConfig.ReadonlyRootfs and
             .[0].HostConfig.NetworkMode == "bridge" and .[0].HostConfig.CapDrop == ["ALL"] and
             .[0].HostConfig.LogConfig.Type == "local" and
@@ -108,7 +163,10 @@ runs:
             ([.[0].Mounts[] | select(.Type != "tmpfs") | [.Type, .Source, .Destination, .RW]] | sort) ==
             ([["bind", ($root + "/input"), "/input", false],
               ["bind", ($root + "/output"), "/output", true],
-              ["bind", ($root + "/toolchain"), "/toolchain", false]] | sort)' >/dev/null
+              ["bind", ($root + "/toolchain"), "/toolchain", false]] | sort)' <<< "$inspected" >/dev/null 2>&1; then
+            printf 'Docker startup pre-receipt: mode=%s phase=container-manifest exit=1 stderr_layers=unavailable\n' "$mode" >&2
+            return 1
+          fi
           stderr="$(
             {
               status=0
@@ -133,9 +191,19 @@ runs:
           daemon="$(probe_command 8 docker inspect --format '{{.State.Error}}' "$fixture" 2>/dev/null | startup_layers)" ||
             daemon=unavailable
           printf 'Docker startup probe: mode=%s start_exit=%s wait_exit=%s started=%s container_exit=%s oom=%s daemon_layers=%s stderr_layers=%s\n'             "$mode" "$start_code" "$wait_code" "$started" "$exit_code" "$oom" "$daemon" "$stderr"
-          retire
+          if ! retire; then
+            trap - EXIT
+            printf 'Docker startup cleanup: outcome=unverified\n' >&2 || :
+            return 1
+          fi
           [[ "$start_code" == 0 && "$started" == true && "$exit_code" == 0 && "$oom" == false ]]
           [[ "$mode" != detached || "$wait_code" == 0 ]]
         }
+        image_inspected="$(probe_pre_receipt both image-inspect 8 docker image inspect "$toolchain")"
+        if ! jq -e --arg ref "$toolchain" 'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
+          (.[0].RepoDigests | index($ref) != null) and (.[0].Config.Volumes // {}) == {}' <<< "$image_inspected" >/dev/null 2>&1; then
+          printf 'Docker startup pre-receipt: mode=both phase=image-manifest exit=1 stderr_layers=unavailable\n' >&2
+          exit 1
+        fi
         probe_start detached
         probe_start attached
