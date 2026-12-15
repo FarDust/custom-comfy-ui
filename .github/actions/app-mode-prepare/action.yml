@@ -65,6 +65,8 @@ runs:
         work="$APP_QA_WORK"
         umask 077
         mkdir -p "$work/toolchain/node" "$work/toolchain-docker" "$work/browser/node_modules"
+        install -m 0444 "$GITHUB_WORKSPACE/.github/actions/app-mode-prepare/native-v8-observer.cjs" \
+          "$work/toolchain/native-v8-observer.cjs"
         export DOCKER_CONFIG="$work/toolchain-docker"
         stock="${CARRIER_INPUT:-${CARRIER:-}}"
         [[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]
@@ -291,26 +293,90 @@ runs:
           printf '%s\n' "$peak"
         }
         native_typecheck_marker() {
-          # Match the pinned bridge stderr banner after this typecheck starts.
-          # This output is guest advisory, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+          # Retain fixed numeric projections only. These heap observations are
+          # advisory, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
           LC_ALL=C awk '
+            function decimal(value) { return value ~ /^[0-9]+$/ && length(value) <= 12 }
+            function maximum(left, right) { return left > right ? left : right }
             $0 == "NCC_FRONTEND_TYPECHECK_BEGIN" { begins++; next }
             $0 == "NCC_FRONTEND_TYPECHECK_END" { ends++; next }
-            begins == 1 && !ends && $0 == "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork" { native = 1 }
-            END { if (begins == 1 && ends <= 1 && native) print "native-init-observed"; else print "unknown" }'
+            /^NCC_FRONTEND_TYPECHECK_/ { torn = 1; next }
+            begins != 1 || ends { next }
+            $0 == "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork" { native++; next }
+            /^NCC_FRONTEND_V8_OBSERVER/ {
+              observers++;
+              if ($1 != "NCC_FRONTEND_V8_OBSERVER" || NF != 2 || !decimal($2) || $2 == 0) bad_v8 = 1;
+              else pid = $2;
+              next;
+            }
+            native != 1 { next }
+            /^NCC_FRONTEND_V8_USAGE/ {
+              if ($1 != "NCC_FRONTEND_V8_USAGE" || NF != 9 || !decimal($2) || $2 != pid) bad_v8 = 1;
+              for (i = 3; i <= 9; i++) if (!decimal($i)) bad_v8 = 1;
+              if (!bad_v8 && $3 <= $4 && ++v8_count <= 475) {
+                v8_used = maximum(v8_used, $3 + 0); v8_total = maximum(v8_total, $4 + 0);
+                embedder = maximum(embedder, $5 + 0); backing = maximum(backing, $6 + 0);
+                if ($9 + 0 >= anon) {
+                  anon = $9 + 0; current = $8 + 0; rss = $7 + 0; used_at_anon_peak = $3 + 0;
+                }
+              } else bad_v8 = 1;
+              next;
+            }
+            /^gc [0-9]/ {
+              for (i = 1; i + 4 <= NF; i++) {
+                if ($i !~ /^[0-9]+->[0-9]+->[0-9]+$/ || $(i+1) != "MB," ||
+                    !decimal($(i+2)) || $(i+3) != "MB" || $(i+4) != "goal,") continue;
+                split($i, heap, "->");
+                if (!decimal(heap[1]) || !decimal(heap[2]) || !decimal(heap[3])) break;
+                gc_count++;
+                go_live = maximum(go_live, heap[3] + 0); go_goal = maximum(go_goal, $(i+2) + 0);
+                next;
+              }
+              bad_gc = 1;
+              next;
+            }
+            /^scav / {
+              if (NF < 14 || !decimal($2) || !decimal($6) || !decimal($10) ||
+                  $3 != "KiB" || $5 != "(bg)," || $7 != "KiB" || $9 != "(eager)," ||
+                  $11 != "KiB" || $12 != "now," || $13 !~ /^[0-9]+%$/ || $14 != "util") bad_scav = 1;
+              else { scav_count++; released = maximum(released, $10 + 0); }
+            }
+            END {
+              active = begins == 1 && ends <= 1 && native == 1 && !torn;
+              print active ? "native-init-observed" : "unknown";
+              if (active && gc_count > 0 && gc_count <= 4096 && !bad_gc)
+                printf "Advisory frontend Go: observed=sampled gc_samples=%d live_peak_mib=%.0f goal_peak_mib=%.0f\n",
+                       gc_count, go_live, go_goal;
+              else print "Advisory frontend Go: observed=unknown";
+              if (active && scav_count > 0 && scav_count <= 4096 && !bad_scav)
+                printf "Advisory frontend Go scavenger: observed=sampled samples=%d released_peak_kib=%.0f\n",
+                       scav_count, released;
+              else print "Advisory frontend Go scavenger: observed=unknown";
+              if (active && observers == 1 && v8_count > 0 && !bad_v8)
+                printf "Advisory frontend V8: observed=sampled samples=%d used_peak_bytes=%.0f allocated_peak_bytes=%.0f embedder_peak_bytes=%.0f backing_peak_bytes=%.0f sampled_anon_peak_bytes=%.0f concurrent_rss_bytes=%.0f concurrent_cgroup_bytes=%.0f concurrent_v8_used_bytes=%.0f\n",
+                       v8_count, v8_used, v8_total, embedder, backing, anon, rss, current, used_at_anon_peak;
+              else print "Advisory frontend V8: observed=unknown";
+            }'
         }
         report_typecheck_attribution() {
-          local stock_rss="$1" observed
+          local stock_rss="$1" observed projection
           # Docker can interleave stdout and stderr out of emission order.
           # The upstream banner and both anchors share stderr.
-          observed="$(timeout --kill-after=1 8 docker logs "$fixture" 2>&1 >/dev/null | native_typecheck_marker)" ||
-            observed=unknown
+          projection="$(timeout --kill-after=1 8 docker logs "$fixture" 2>&1 >/dev/null | native_typecheck_marker)" ||
+            projection=
+          observed="${projection%%$'\n'*}"
           [[ "$stock_rss" =~ ^[1-9][0-9]{0,8}$ ]] || stock_rss=0
           case "$observed" in
             native-init-observed) ;;
             *) if [[ "$stock_rss" != 0 ]]; then observed=stock-sampled; else observed=unknown; fi ;;
           esac
           printf 'Advisory frontend compiler: observed=%s stock_peak_sample_kib=%s\n' "$observed" "$stock_rss" >&2 || :
+          if [[ "$projection" == *$'\n'* ]]; then
+            printf '%s\n' "${projection#*$'\n'}" >&2 || :
+          else
+            printf '%s\n' 'Advisory frontend Go: observed=unknown' 'Advisory frontend Go scavenger: observed=unknown' \
+              'Advisory frontend V8: observed=unknown' >&2 || :
+          fi
         }
         report_sandbox_failure() {
           local phase="$1" attach="$2" state="$3" daemon="$4" stderr="$5" stock_rss="$6" running exit_code oom stage category
@@ -661,7 +727,8 @@ runs:
           before_typecheck="$(record_frontend_memory before-typecheck /sys/fs/cgroup)" || before_typecheck=""
           typecheck_exit=0
           (printf "%s\n" "NCC_FRONTEND_TYPECHECK_BEGIN" >&2) || :
-          PNPM_CONFIG_NODE_OPTIONS="--no-experimental-webstorage --max-old-space-size=4096" \
+          GODEBUG="${GODEBUG:+$GODEBUG,}gctrace=1,scavtrace=1" \
+            PNPM_CONFIG_NODE_OPTIONS="--no-experimental-webstorage --max-old-space-size=4096 --require=/toolchain/native-v8-observer.cjs" \
             pnpm run typecheck || typecheck_exit=$?
           (printf "%s\n" "NCC_FRONTEND_TYPECHECK_END" >&2) || :
           after_typecheck="$(record_frontend_memory after-typecheck /sys/fs/cgroup)" || after_typecheck=""

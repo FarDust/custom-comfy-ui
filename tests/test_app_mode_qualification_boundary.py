@@ -159,7 +159,7 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
     ],
 )
 def test_sandbox_failure_reports_only_typed_docker_state_and_fixed_categories(
-    phase, state, expected_stage, guest_text, expected_category,
+    tmp_path, phase, state, expected_stage, guest_text, expected_category,
 ) -> None:
     bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
     if bash is None:
@@ -171,8 +171,10 @@ def test_sandbox_failure_reports_only_typed_docker_state_and_fixed_categories(
         + 'timeout() { printf "%s\\n" "$GUEST_TEXT" "::error::untrusted-workflow-command" "fixture-sensitive"; }\n'
         + 'fixture=owned; report_sandbox_failure "$1" 1 "$2" mount oci-launch 0\n'
     )
+    script = tmp_path / "sandbox-diagnostic-test.sh"
+    script.write_text(program, encoding="utf-8", newline="\n")
     result = subprocess.run(
-        [bash, "--noprofile", "--norc", "-c", program, "sandbox-diagnostic-test", phase, state],
+        [bash, "--noprofile", "--norc", script.as_posix(), phase, state],
         env={**os.environ, "GUEST_TEXT": guest_text},
         capture_output=True, check=True, text=True, timeout=8,
     )
@@ -477,7 +479,7 @@ def test_public_registry_metadata_handoff_is_scoped_and_bounded(tmp_path, case) 
     assert result.stdout == ""
 
 
-def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
+def test_frontend_memory_receipt_projects_only_bounded_numeric_fields(tmp_path) -> None:
     bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
     if bash is None:
         pytest.skip("Bash workflow interpreter unavailable")
@@ -492,15 +494,23 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields() -> None:
         "NCC_FRONTEND_MEMORY after-typecheck 9 9 9 9 9 9 ::error::untrusted",
         "NCC_FRONTEND_MEMORY unknown 4 4 4 4 4 4",
     ])
+    script = tmp_path / "memory-receipt-test.sh"
+    script.write_text(
+        function
+        + 'timeout() { printf "%s\\n" "$GUEST_TEXT"; }\n'
+        + 'fixture=owned; report_sandbox_failure build 72 "false 72 true" none none 0',
+        encoding="utf-8", newline="\n",
+    )
     result = subprocess.run(
-        [bash, "--noprofile", "--norc", "-c", function
-         + 'timeout() { printf "%s\\n" "$GUEST_TEXT"; }\n'
-         + 'fixture=owned; report_sandbox_failure build 72 "false 72 true" none none 0'],
+        [bash, "--noprofile", "--norc", script.as_posix()],
         env={**os.environ, "GUEST_TEXT": lines}, capture_output=True, text=True, check=True, timeout=8,
     )
     assert result.stdout == ""
     assert result.stderr.splitlines()[1:] == [
         "Advisory frontend compiler: observed=unknown stock_peak_sample_kib=0",
+        "Advisory frontend Go: observed=unknown",
+        "Advisory frontend Go scavenger: observed=unknown",
+        "Advisory frontend V8: observed=unknown",
         "Advisory frontend memory: checkpoint=before-typecheck current_bytes=100000 "
         "cumulative_peak_bytes=300000 oom_kill_count=0 anon_bytes=70000 file_bytes=20000 shmem_bytes=1000",
         "Advisory frontend memory: checkpoint=after-typecheck current_bytes=200000 "
@@ -549,7 +559,64 @@ def test_typecheck_attribution_reports_only_validated_advisory_fields(
         capture_output=True, check=True, encoding="utf-8", timeout=8,
     )
     assert result.stdout == ""
-    assert result.stderr == f"Advisory frontend compiler: observed={observation} stock_peak_sample_kib={rss}\n"
+    assert result.stderr.splitlines() == [
+        f"Advisory frontend compiler: observed={observation} stock_peak_sample_kib={rss}",
+        "Advisory frontend Go: observed=unknown",
+        "Advisory frontend Go scavenger: observed=unknown",
+        "Advisory frontend V8: observed=unknown",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["valid", "duplicate-observer", "torn", "stock-only", "foreign-pid"])
+def test_runtime_footprint_projects_only_native_numeric_samples(mode) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    function = source[source.index("native_typecheck_marker() {"):source.index("report_typecheck_attribution() {")]
+    observer = "NCC_FRONTEND_V8_OBSERVER 70"
+    gc = "gc 12 @3.41s 2%: 0.1+1+0.5 ms clock, 0+3/2/5+1 ms cpu, 44->52->31 MB, 55 MB goal, 0 MB stacks"
+    scav = "scav 0 KiB work (bg), 64 KiB work (eager), 65536 KiB now, 97% util"
+    lines = [
+        "NCC_FRONTEND_TYPECHECK_BEGIN",
+        observer,
+        "gc 1 @1s 2%: 0+0+0 ms clock, 0+0/0/0+0 ms cpu, 99->99->99 MB, 99 MB goal, 0 MB stacks",
+    ]
+    if mode != "stock-only":
+        lines.append("▎ TNB ACTIVE — `typescript` is the tsgo-backed fork")
+    if mode == "duplicate-observer":
+        lines.append(observer)
+    sample_pid = 71 if mode == "foreign-pid" else 70
+    lines.extend([
+        gc,
+        scav,
+        "NCC_FRONTEND_V8_USAGE 70 688 900 2 8 1300 1700 1200",
+        f"NCC_FRONTEND_V8_USAGE {sample_pid} 600 901 3 9 1350 1800 1400",
+        "::error::raw diagnostic must not be emitted",
+    ])
+    if mode == "torn":
+        lines.extend(["gc 13 @4.0s", "scav 10 KiB", "NCC_FRONTEND_V8_USAGE 70 800"])
+    lines.extend(["NCC_FRONTEND_TYPECHECK_END", gc, "NCC_FRONTEND_V8_USAGE 70 500 600 4 10 1400 1850 1550"])
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-eu", "-c", function + "native_typecheck_marker"],
+        input="\n".join(lines) + "\n", capture_output=True, encoding="utf-8", check=True, timeout=8,
+    )
+    expected = [
+        "native-init-observed" if mode != "stock-only" else "unknown",
+        "Advisory frontend Go: observed=unknown",
+        "Advisory frontend Go scavenger: observed=unknown",
+        "Advisory frontend V8: observed=unknown",
+    ]
+    if mode not in {"torn", "stock-only"}:
+        expected[1] = "Advisory frontend Go: observed=sampled gc_samples=1 live_peak_mib=31 goal_peak_mib=55"
+        expected[2] = "Advisory frontend Go scavenger: observed=sampled samples=1 released_peak_kib=65536"
+    if mode == "valid":
+        expected[3] = (
+            "Advisory frontend V8: observed=sampled samples=2 used_peak_bytes=688 allocated_peak_bytes=901 "
+            "embedder_peak_bytes=3 backing_peak_bytes=9 sampled_anon_peak_bytes=1400 concurrent_rss_bytes=1350 "
+            "concurrent_cgroup_bytes=1800 concurrent_v8_used_bytes=600"
+        )
+    assert result.stdout.splitlines() == expected and result.stderr == ""
 
 
 @pytest.mark.parametrize(("mode", "rss"), [("valid", 125531), ("failed", 0), ("unrelated", 0), ("malformed", 0)])
@@ -615,7 +682,8 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     pnpm = (
         'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; '
         'printf "%s\\n" "$2"; '
-        'printf "%s=%s\\n" "$2" "$PNPM_CONFIG_NODE_OPTIONS" >> "$FIXTURE_CONFIG_LOG"; '
+        'printf "%s=%s|%s|%s|%s\\n" "$2" "$PNPM_CONFIG_NODE_OPTIONS" "$GODEBUG" "$GOGC" "$GOMEMLIMIT" '
+        '>> "$FIXTURE_CONFIG_LOG"; '
         'test "$2" != "$FIXTURE_FAIL"; }\n'
     )
     write_marker = tmp_path / "receipt-write-error"
@@ -637,6 +705,9 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
             "FIXTURE_WRITE_MARKER": str(write_marker),
             "FIXTURE_CONFIG_LOG": str(tmp_path / "config.log"),
             "PNPM_CONFIG_NODE_OPTIONS": "fixture-bundle-setting",
+            "GODEBUG": "asyncpreemptoff=1",
+            "GOGC": "fixture-go-gc",
+            "GOMEMLIMIT": "fixture-go-memory",
         },
         capture_output=True, text=True, check=False, timeout=8,
     )
@@ -651,9 +722,12 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     ])
     assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
     config_log = (tmp_path / "config.log").read_text(encoding="utf-8").splitlines()
-    expected_config = ["typecheck=--no-experimental-webstorage --max-old-space-size=4096"]
+    expected_config = [
+        "typecheck=--no-experimental-webstorage --max-old-space-size=4096 --require=/toolchain/native-v8-observer.cjs"
+        "|asyncpreemptoff=1,gctrace=1,scavtrace=1|fixture-go-gc|fixture-go-memory",
+    ]
     if failure != "typecheck":
-        expected_config.append("build:dist=fixture-bundle-setting")
+        expected_config.append("build:dist=fixture-bundle-setting|asyncpreemptoff=1|fixture-go-gc|fixture-go-memory")
     assert config_log == expected_config
     assert lines[:len(expected)] == expected
     assert write_marker.is_file() == (receipt_error != "none")

@@ -317,6 +317,24 @@ process arguments or guest log text appear in this receipt.
 
 [Docker process table reference](https://docs.docker.com/reference/cli/docker/container/top/).
 
+Sample each runtime during the native phase before choosing a memory change.
+Use Go's garbage-collection and scavenger counters and Node's in-process
+inspector heap-usage query on the pinned compiler isolate. The observer is a
+Node preload because that API needs the existing Node process. It selects the
+exact wrapper under the signed App Mode workspace by its working directory
+and resolved entry-point path. It opens no
+listener or transport, runs in an unreferenced worker, issues at most one
+query at a time, and emits bounded numeric records. Compare each V8 sample
+with process RSS and contemporaneous cgroup memory. Go and V8 counters
+describe different heaps. Keep process exits and Docker OOM state authoritative
+and leave a missing, ambiguous or torn trace unknown. Keep runtime settings,
+image, compiler commands and resource ceilings unchanged. The diagnostic emits
+no process arguments, raw traces, report files or heap dumps.
+
+[Pinned Node inspector and Worker](https://github.com/nodejs/node/blob/v26.8.2/doc/api/inspector.md)
+· [Pinned V8 heap usage fields](https://github.com/nodejs/node/blob/v26.8.2/deps/v8/include/js_protocol.pdl)
+· [Go runtime trace fields](https://pkg.go.dev/runtime).
+
 Scope a 4 GiB V8 old-space limit to the original typecheck command. The
 upstream workspace default is 8 GiB, beyond the sandbox's 6 GiB total.
 A scoped pnpm setting takes precedence over that workspace default while
