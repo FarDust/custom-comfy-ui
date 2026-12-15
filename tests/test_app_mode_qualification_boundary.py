@@ -202,7 +202,7 @@ def test_start_error_classifier_emits_only_enum_for_a_bounded_sample(raw, catego
     if bash is None:
         pytest.skip("Bash workflow interpreter unavailable")
     source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
-    functions = source[source.index("classify_start_error() {"):source.index("report_sandbox_failure() {")]
+    functions = source[source.index("classify_start_error() {"):source.index("stock_typecheck_rss() {")]
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-c", functions + "bounded_start_error"],
         input=raw,
@@ -512,6 +512,7 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields(tmp_path) 
         "Advisory frontend Go: observed=unknown",
         "Advisory frontend Go scavenger: observed=unknown",
         "Advisory frontend V8: observed=unknown",
+        "Advisory frontend stock phase: observed=unknown",
         "Advisory frontend memory: checkpoint=before-typecheck current_bytes=100000 "
         "cumulative_peak_bytes=300000 oom_kill_count=0 anon_bytes=70000 file_bytes=20000 shmem_bytes=1000",
         "Advisory frontend memory: checkpoint=after-typecheck current_bytes=200000 "
@@ -520,21 +521,36 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields(tmp_path) 
 
 
 @pytest.mark.parametrize(
-    ("stderr_lines", "stdout_lines", "sample", "logs_status", "observation", "rss"),
+    ("stderr_lines", "stdout_lines", "sample", "logs_status", "observation", "rss", "stock_phase"),
     [
-        ("", "", "0", 0, "unknown", 0),
-        ("banner", "", "125531", 0, "stock-sampled", 125531),
-        ("begin,banner", "", "125531", 0, "native-init-observed", 125531),
-        ("begin,banner", "", "0", 1, "unknown", 0),
-        ("banner,begin", "", "0", 0, "unknown", 0),
-        ("begin,end,banner", "", "0", 0, "unknown", 0),
-        ("begin,begin,banner", "", "malformed ::error::", 0, "unknown", 0),
-        ("banner", "begin,end", "0", 0, "unknown", 0),
-        ("begin,end", "banner", "0", 0, "unknown", 0),
+        ("", "", "0", 0, "unknown", 0, "unknown"),
+        ("banner", "", "125531", 0, "stock-sampled", 125531, "unknown"),
+        ("begin,banner", "", "125531", 0, "native-init-observed", 125531, "unknown"),
+        ("begin,banner", "", "0", 1, "unknown", 0, "unknown"),
+        ("banner,begin", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,end,banner", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,begin,banner", "", "malformed ::error::", 0, "unknown", 0, "unknown"),
+        ("banner", "begin,end", "0", 0, "unknown", 0, "unknown"),
+        ("begin,end", "banner", "0", 0, "unknown", 0, "unknown"),
+        ("begin,ids,idf,end", "", "0", 0, "unknown", 0, "identity status=failed"),
+        ("begin,ids,idc,ds,df,end", "", "90", 0, "stock-sampled", 90, "declarations status=failed"),
+        ("begin,ids,idc,ds,dc,apps,appf,end", "", "90", 0, "stock-sampled", 90, "application status=failed"),
+        ("begin,ids,idc,ds,dc,apps,appc,end", "", "0", 0, "unknown", 0, "application status=completed"),
+        ("begin,ids,idc,end", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,ids,idc,ds,dc,end", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,ids,idc", "", "0", 0, "unknown", 0, "identity status=completed"),
+        ("begin,ids,idc,ds", "", "0", 0, "unknown", 0, "declarations status=started"),
+        ("begin,ids,idc,ds,dc", "", "0", 0, "unknown", 0, "declarations status=completed"),
+        ("begin,ids,idc,ds,dc,apps", "", "0", 0, "unknown", 0, "application status=started"),
+        ("begin,ids,idc,ds,dc,apps,end", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,ids,idc,apps,appf,end", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,ids,ids,idf,end", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,ids,idc,ds,bad,end", "", "0", 0, "unknown", 0, "unknown"),
+        ("begin,end", "ids,idf", "0", 0, "unknown", 0, "unknown"),
     ],
 )
 def test_typecheck_attribution_reports_only_validated_advisory_fields(
-    stderr_lines, stdout_lines, sample, logs_status, observation, rss,
+    stderr_lines, stdout_lines, sample, logs_status, observation, rss, stock_phase,
 ) -> None:
     bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
     if bash is None:
@@ -545,6 +561,12 @@ def test_typecheck_attribution_reports_only_validated_advisory_fields(
         "begin": "NCC_FRONTEND_TYPECHECK_BEGIN",
         "end": "NCC_FRONTEND_TYPECHECK_END",
         "banner": "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork",
+        "bad": "NCC_FRONTEND_STOCK_PHASE declarations failed ::error::sensitive",
+        **{
+            f"{short}{state[0]}": f"NCC_FRONTEND_STOCK_PHASE {phase} {state}"
+            for short, phase in (("id", "identity"), ("d", "declarations"), ("app", "application"))
+            for state in ("started", "completed", "failed")
+        },
     }
     stderr = "\n".join(markers[item] for item in stderr_lines.split(",") if item)
     stdout = "\n".join(markers[item] for item in stdout_lines.split(",") if item)
@@ -565,6 +587,7 @@ def test_typecheck_attribution_reports_only_validated_advisory_fields(
         "Advisory frontend Go: observed=unknown",
         "Advisory frontend Go scavenger: observed=unknown",
         "Advisory frontend V8: observed=unknown",
+        f"Advisory frontend stock phase: observed={stock_phase}",
     ]
 
 
@@ -607,6 +630,7 @@ def test_runtime_footprint_projects_only_native_numeric_samples(mode) -> None:
         "Advisory frontend Go: observed=unknown",
         "Advisory frontend Go scavenger: observed=unknown",
         "Advisory frontend V8: observed=unknown",
+        "Advisory frontend stock phase: observed=unknown",
     ]
     if mode not in {"torn", "stock-only"}:
         expected[1] = "Advisory frontend Go: observed=sampled gc_samples=1 live_peak_mib=31 goal_peak_mib=55"
@@ -673,7 +697,9 @@ def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss
     ("typecheck:app", 72, "after-typecheck"),
     ("build:dist", 68, "after-bundle"),
 ])
-@pytest.mark.parametrize("receipt_error", ["none", "return", "sigpipe", "anchor-return", "anchor-sigpipe"])
+@pytest.mark.parametrize("receipt_error", [
+    "none", "return", "sigpipe", "anchor-return", "anchor-sigpipe", "phase-return", "phase-sigpipe",
+])
 def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     tmp_path, failure, code, last_checkpoint, receipt_error,
 ) -> None:
@@ -719,7 +745,9 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         'printf() { if { test "$#" -gt 2 && test "$1" = "%s\\n" '
         '&& { test "$FIXTURE_RECEIPT_ERROR" = return || test "$FIXTURE_RECEIPT_ERROR" = sigpipe; }; } '
         '|| { test "$#" -eq 2 && [[ "$2" == NCC_FRONTEND_TYPECHECK_* ]] '
-        '&& [[ "$FIXTURE_RECEIPT_ERROR" == anchor-* ]]; }; then : > "$FIXTURE_WRITE_MARKER"; '
+        '&& [[ "$FIXTURE_RECEIPT_ERROR" == anchor-* ]]; } '
+        '|| { [[ "$1" == NCC_FRONTEND_STOCK_PHASE* ]] && [[ "$FIXTURE_RECEIPT_ERROR" == phase-* ]]; }; '
+        'then : > "$FIXTURE_WRITE_MARKER"; '
         'if [[ "$FIXTURE_RECEIPT_ERROR" == *sigpipe ]]; then kill -s PIPE "$BASHPID"; fi; '
         'return 1; fi; command printf "$@"; }\n'
     )
@@ -752,6 +780,17 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     assert anchors == ([] if receipt_error.startswith("anchor-") else [
         "NCC_FRONTEND_TYPECHECK_BEGIN", "NCC_FRONTEND_TYPECHECK_END",
     ])
+    phases = [line for line in result.stderr.splitlines() if line.startswith("NCC_FRONTEND_STOCK_PHASE ")]
+    expected_phases = []
+    if not receipt_error.startswith("phase-"):
+        for phase, failure_name in (("identity", "compiler-identity"), ("declarations", "typecheck:packages"),
+                                    ("application", "typecheck:app")):
+            expected_phases.append(f"NCC_FRONTEND_STOCK_PHASE {phase} started")
+            failed = failure == failure_name
+            expected_phases.append(f"NCC_FRONTEND_STOCK_PHASE {phase} {'failed' if failed else 'completed'}")
+            if failed:
+                break
+    assert phases == expected_phases
     assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
     config_log = config_marker.read_text(encoding="utf-8").splitlines()
     expected_config = [
@@ -781,7 +820,7 @@ def test_stock_typecheck_guard_reads_actual_cli_peer_metadata(tmp_path, case, co
     if node is None:
         pytest.skip("Node interpreter unavailable for compiler identity test")
     source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
-    begin = source.index("if ! /toolchain/node/bin/node -e", source.index("typecheck_stock() {"))
+    begin = source.index("if ! /toolchain/node/bin/node -e", source.index("stock_identity() {"))
     command = source[begin + len("if ! "):source.index("; then", begin)]
     pinned, evaluate, script, signed_cli = shlex.split(command)
     assert pinned == "/toolchain/node/bin/node" and evaluate == "-e"

@@ -301,9 +301,24 @@ runs:
           LC_ALL=C awk '
             function decimal(value) { return value ~ /^[0-9]+$/ && length(value) <= 12 }
             function maximum(left, right) { return left > right ? left : right }
+            BEGIN {
+              label[1] = "identity"; label[2] = "declarations"; label[3] = "application";
+              for (i = 1; i <= 3; i++) order[label[i]] = i;
+            }
             $0 == "NCC_FRONTEND_TYPECHECK_BEGIN" { begins++; next }
             $0 == "NCC_FRONTEND_TYPECHECK_END" { ends++; next }
             /^NCC_FRONTEND_TYPECHECK_/ { torn = 1; next }
+            /^NCC_FRONTEND_STOCK_PHASE/ {
+              if ($1 != "NCC_FRONTEND_STOCK_PHASE" || NF != 3 || begins != 1 || ends || stock_failed || !($2 in order)) {
+                bad_stock = 1; next;
+              }
+              step = order[$2];
+              if ($3 == "started" && !stock_active && step == stock_complete + 1) stock_active = step;
+              else if ($3 == "completed" && stock_active == step) { stock_complete = step; stock_active = 0; }
+              else if ($3 == "failed" && stock_active == step) { stock_failed = step; stock_active = 0; }
+              else bad_stock = 1;
+              next;
+            }
             begins != 1 || ends { next }
             $0 == "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork" { native++; next }
             /^NCC_FRONTEND_V8_OBSERVER/ {
@@ -359,6 +374,16 @@ runs:
                 printf "Advisory frontend V8: observed=sampled samples=%d used_peak_bytes=%.0f allocated_peak_bytes=%.0f embedder_peak_bytes=%.0f backing_peak_bytes=%.0f sampled_anon_peak_bytes=%.0f concurrent_rss_bytes=%.0f concurrent_cgroup_bytes=%.0f concurrent_v8_used_bytes=%.0f\n",
                        v8_count, v8_used, v8_total, embedder, backing, anon, rss, current, used_at_anon_peak;
               else print "Advisory frontend V8: observed=unknown";
+              if (begins != 1 || ends > 1 || torn || bad_stock ||
+                  (ends && !stock_failed && stock_complete != 3))
+                print "Advisory frontend stock phase: observed=unknown";
+              else if (stock_failed)
+                printf "Advisory frontend stock phase: observed=%s status=failed\n", label[stock_failed];
+              else if (stock_active)
+                printf "Advisory frontend stock phase: observed=%s status=started\n", label[stock_active];
+              else if (stock_complete)
+                printf "Advisory frontend stock phase: observed=%s status=completed\n", label[stock_complete];
+              else print "Advisory frontend stock phase: observed=unknown";
             }'
         }
         report_typecheck_attribution() {
@@ -378,7 +403,7 @@ runs:
             printf '%s\n' "${projection#*$'\n'}" >&2 || :
           else
             printf '%s\n' 'Advisory frontend Go: observed=unknown' 'Advisory frontend Go scavenger: observed=unknown' \
-              'Advisory frontend V8: observed=unknown' >&2 || :
+              'Advisory frontend V8: observed=unknown' 'Advisory frontend stock phase: observed=unknown' >&2 || :
           fi
         }
         report_sandbox_failure() {
@@ -729,9 +754,7 @@ runs:
           )
           before_typecheck="$(record_frontend_memory before-typecheck /sys/fs/cgroup)" || before_typecheck=""
           typecheck_exit=0
-          typecheck_stock() {
-            # Keep the signed package build and use the Vue CLI stock app
-            # checker, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+          stock_identity() {
             if ! /toolchain/node/bin/node -e "
               const { realpathSync } = require(\"node:fs\")
               const { createRequire } = require(\"node:module\")
@@ -746,9 +769,24 @@ runs:
               printf "%s\n" "Pinned stock Vue typecheck package identity differs" >&2
               return 1
             fi
-            /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
+          }
+          stock_phase() (
+            stock_step="$1"
+            shift
+            (printf "NCC_FRONTEND_STOCK_PHASE %s started\n" "$stock_step" >&2) || :
+            stock_status=0
+            "$@" || stock_status=$?
+            if [ "$stock_status" -eq 0 ]; then stock_outcome=completed; else stock_outcome=failed; fi
+            (printf "NCC_FRONTEND_STOCK_PHASE %s %s\n" "$stock_step" "$stock_outcome" >&2) || :
+            exit "$stock_status"
+          )
+          typecheck_stock() {
+            # Keep the signed package build and use the Vue CLI stock app
+            # checker, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+            stock_phase identity stock_identity &&
+            stock_phase declarations /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
               /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js -b /output/frontend/tsconfig.packages.json &&
-              /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
+            stock_phase application /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
                 /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js --noEmit --project /output/frontend/tsconfig.json
           }
           (printf "%s\n" "NCC_FRONTEND_TYPECHECK_BEGIN" >&2) || :

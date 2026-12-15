@@ -369,6 +369,11 @@ and no automatic compiler switch. Record the selected identity and phase
 arguments in the packet provenance. Keep bounded process and cgroup failure
 diagnostics, including the advisory native observer projection for interpreting
 historical or unexpected native markers, with Docker OOM as authoritative.
+For stock checks, report the last verified phase transition from an ordered,
+fixed stderr marker sequence covering compiler identity, declarations and the
+application. A start without a terminal transition establishes entry into a
+phase only. An incomplete or malformed sequence stays unknown. The marker
+write cannot change the compiler or wrapper exit.
 
 A reduced offline Linux comparison showed matching accepted and rejected Vue
 template and TypeScript diagnostics from the locked app compiler paths.
