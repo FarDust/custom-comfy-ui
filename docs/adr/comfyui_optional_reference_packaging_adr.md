@@ -61,7 +61,8 @@ carrier before advancing the overlay's lock. The private workflow and its inputs
    Run the build without build credentials and with outbound traffic disabled
    once the declared dependencies have been fetched. Preserve any install
    failure for diagnosis instead of relaxing the lockfile.
-3. Run upstream's `pnpm run typecheck` and `pnpm run build:dist` with `DISTRIBUTION=localhost`,
+3. Run the locked Vue CLI package-reference build and stock app typecheck
+   described below, followed by upstream's `pnpm run build:dist` with `DISTRIBUTION=localhost`,
    `USE_PROD_CONFIG=true` and `ENABLE_MINIFY=true`. Record exact environment,
    tool versions, source tree, lock blob and patch digest. Record the upstream
    commit in `FRONTEND_COMMIT_HASH`; use the tree and artifact digests to
@@ -299,7 +300,7 @@ are advisory.
 A process can emit a matching marker, and a whole-container OOM can leave
 none. Use Docker's OOM state as the primary evidence of a cgroup kill.
 
-When typecheck fails, distinguish evidence about its two compilers before
+During the native bridge investigation, distinguish evidence about its two compilers before
 changing another memory setting. The pinned wrapper finishes the stock
 workspace declaration build before starting the native bridge. The host
 samples the owned build container's process table at most once per second
@@ -343,6 +344,40 @@ and the Node portion of the application typecheck. The application checker
 also uses an in-process Go bridge with a separate native heap. The Vite
 bundle keeps the upstream options. Verify the complete typecheck and bundle
 under the same sandbox limits before treating this as an OOM remedy.
+
+### Explicit stock app typecheck
+
+The native application checker exhausted the build cgroup even with its 4 GiB
+Node old-space setting. The stock Vue CLI already owns the preceding package
+declaration build. Select that same locked Vue CLI with its default
+TypeScript compiler for the App Mode application check. Retain the package
+references in `tsconfig.packages.json`, then check the same application root
+with `--noEmit --project tsconfig.json`. Keep Vue template checking,
+diagnostics, project options and the producer's asset checks. The signed
+frontend files, lock and offline installation are unchanged.
+
+Resolve both phases through the installed `vue-tsc` 3.3.11 and TypeScript
+6.0.3 inputs from the verified frozen lock, with the pinned Node interpreter.
+Read the identity from the actual CLI and its resolved TypeScript peer with
+Node's own module resolver. Keep this probe within the installed toolchain's
+existing dependencies and run it before either compilation phase.
+Keep the 4 GiB old-space limit and existing webstorage flag for each compiler
+process. Require successful package declarations before app checking and
+successful app checking before the existing Vite build. A compiler error or
+identity mismatch fails the typecheck stage. There is one explicit app compiler
+and no automatic compiler switch. Record the selected identity and phase
+arguments in the packet provenance. Keep bounded process and cgroup failure
+diagnostics, including the advisory native observer projection for interpreting
+historical or unexpected native markers, with Docker OOM as authoritative.
+
+A reduced offline Linux comparison showed matching accepted and rejected Vue
+template and TypeScript diagnostics from the locked app compiler paths.
+The production acceptance requires both exact hosted image variants to finish
+the full declaration build, application check and Vite bundling under the
+unchanged 6 GiB sandbox, then verify the packaged asset and qualification
+receipts. The reduced result cannot establish declaration equivalence,
+full-graph diagnostics or memory fit. Keep the earlier native failure receipt
+and defer image promotion until the exact hosted checks have completed.
 
 The lock-pinned `ffmpeg-static@5.3.0` lifecycle expects an FFmpeg binary from
 release `b6.1.1`. The previous connected fetch performed that download.

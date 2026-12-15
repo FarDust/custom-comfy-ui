@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -507,7 +508,7 @@ def test_frontend_memory_receipt_projects_only_bounded_numeric_fields(tmp_path) 
     )
     assert result.stdout == ""
     assert result.stderr.splitlines()[1:] == [
-        "Advisory frontend compiler: observed=unknown stock_peak_sample_kib=0",
+        "Advisory frontend compiler: selected=vue-tsc-stock observed=unknown stock_peak_sample_kib=0",
         "Advisory frontend Go: observed=unknown",
         "Advisory frontend Go scavenger: observed=unknown",
         "Advisory frontend V8: observed=unknown",
@@ -560,7 +561,7 @@ def test_typecheck_attribution_reports_only_validated_advisory_fields(
     )
     assert result.stdout == ""
     assert result.stderr.splitlines() == [
-        f"Advisory frontend compiler: observed={observation} stock_peak_sample_kib={rss}",
+        f"Advisory frontend compiler: selected=vue-tsc-stock observed={observation} stock_peak_sample_kib={rss}",
         "Advisory frontend Go: observed=unknown",
         "Advisory frontend Go scavenger: observed=unknown",
         "Advisory frontend V8: observed=unknown",
@@ -619,7 +620,10 @@ def test_runtime_footprint_projects_only_native_numeric_samples(mode) -> None:
     assert result.stdout.splitlines() == expected and result.stderr == ""
 
 
-@pytest.mark.parametrize(("mode", "rss"), [("valid", 125531), ("failed", 0), ("unrelated", 0), ("malformed", 0)])
+@pytest.mark.parametrize(("mode", "rss"), [
+    ("valid", 125531), ("explicit-packages", 134000), ("explicit-app", 145000),
+    ("foreign-app", 0), ("failed", 0), ("unrelated", 0), ("malformed", 0),
+])
 def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss) -> None:
     bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
     if bash is None:
@@ -629,14 +633,23 @@ def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss
     package = "vue-tsc@3.3.11_typescript@6.0.3"
     stock = f"/output/frontend/node_modules/.pnpm/{package}/node_modules/vue-tsc/bin/vue-tsc.js"
     node = "/toolchain/node/bin/node"
-    parent = 21 if mode == "unrelated" else 20
+    parent = 21 if mode in {"unrelated", "foreign-app"} else 20
     header = "PID PPID RSS COMMAND" if mode != "malformed" else "unexpected header"
-    snapshot = "\n".join([
+    rows = [
         header,
         f"22 {parent} 125531 {node} {stock} -b /output/frontend/tsconfig.packages.json",
         f"20 19 31313 {node} --import /private/path /output/frontend/scripts/vue-tsc-native.ts --noEmit",
         "23 20 999999 unexpected ::error::untrusted",
-    ])
+    ]
+    explicit = f"{node} --no-experimental-webstorage --max-old-space-size=4096"
+    if mode == "explicit-packages":
+        rows.append(f"24 19 134000 {explicit} /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js "
+                    "-b /output/frontend/tsconfig.packages.json")
+    if mode in {"explicit-app", "foreign-app"}:
+        root = "/output/frontend" if mode == "explicit-app" else "/foreign"
+        rows.append(f"25 19 145000 {explicit} {root}/node_modules/vue-tsc/bin/vue-tsc.js "
+                    "--noEmit --project /output/frontend/tsconfig.json")
+    snapshot = "\n".join(rows)
     program = (
         function
         + 'timeout() { test "$*" = "--kill-after=1 1 docker top owned -ww -o pid,ppid,rss,args" || return 92; '
@@ -655,7 +668,9 @@ def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss
 
 @pytest.mark.parametrize(("failure", "code", "last_checkpoint"), [
     ("none", 0, "after-bundle"),
-    ("typecheck", 72, "after-typecheck"),
+    ("compiler-identity", 72, "after-typecheck"),
+    ("typecheck:packages", 72, "after-typecheck"),
+    ("typecheck:app", 72, "after-typecheck"),
     ("build:dist", 68, "after-bundle"),
 ])
 @pytest.mark.parametrize("receipt_error", ["none", "return", "sigpipe", "anchor-return", "anchor-sigpipe"])
@@ -678,14 +693,27 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     }
     for name, content in files.items():
         (cgroup / name).write_text(content, encoding="utf-8", newline="\n")
-    guest = source[start:end].replace("/sys/fs/cgroup", '"$FIXTURE_CGROUP"')
-    pnpm = (
-        'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; '
+    guest = source[start:end].replace("/sys/fs/cgroup", '"$FIXTURE_CGROUP"').replace("/toolchain/node/bin/node", "node")
+    tools = (
+        'node() { if test "$1" = -e; then '
+        'test "$# $3" = "3 /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js" || return 90; '
+        'test "$FIXTURE_FAIL" != compiler-identity; return "$?"; fi; '
+        'test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=4096" && '
+        'test "$3" = /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js || return 92; '
+        'case "$4" in -b) test "$# $5" = "5 /output/frontend/tsconfig.packages.json" || return 93; '
+        'phase=typecheck:packages;; --noEmit) '
+        'test "$# $5 $6" = "6 --project /output/frontend/tsconfig.json" || return 94; phase=typecheck:app;; '
+        '*) return 95;; esac; printf "%s\\n" "$phase"; '
+        'printf "%s=%s|%s|%s|%s|%s\\n" "$phase" "$1 $2" "$PNPM_CONFIG_NODE_OPTIONS" "$GODEBUG" '
+        '"$GOGC" "$GOMEMLIMIT" >> "$FIXTURE_CONFIG_LOG"; test "$phase" != "$FIXTURE_FAIL"; }\n'
+        'pnpm() { test "$*" = "run build:dist" || return 96; '
         'printf "%s\\n" "$2"; '
         'printf "%s=%s|%s|%s|%s\\n" "$2" "$PNPM_CONFIG_NODE_OPTIONS" "$GODEBUG" "$GOGC" "$GOMEMLIMIT" '
         '>> "$FIXTURE_CONFIG_LOG"; '
         'test "$2" != "$FIXTURE_FAIL"; }\n'
     )
+    config_marker = tmp_path / "config.log"
+    config_marker.touch()
     write_marker = tmp_path / "receipt-write-error"
     emit = (
         'printf() { if { test "$#" -gt 2 && test "$1" = "%s\\n" '
@@ -696,14 +724,14 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         'return 1; fi; command printf "$@"; }\n'
     )
     result = subprocess.run(
-        [bash, "--noprofile", "--norc", "-eu", "-c", emit + pnpm + guest],
+        [bash, "--noprofile", "--norc", "-eu", "-c", emit + tools + guest],
         env={
             **os.environ,
             "FIXTURE_CGROUP": str(cgroup),
             "FIXTURE_FAIL": failure,
             "FIXTURE_RECEIPT_ERROR": receipt_error,
             "FIXTURE_WRITE_MARKER": str(write_marker),
-            "FIXTURE_CONFIG_LOG": str(tmp_path / "config.log"),
+            "FIXTURE_CONFIG_LOG": str(config_marker),
             "PNPM_CONFIG_NODE_OPTIONS": "fixture-bundle-setting",
             "GODEBUG": "asyncpreemptoff=1",
             "GOGC": "fixture-go-gc",
@@ -712,8 +740,12 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         capture_output=True, text=True, check=False, timeout=8,
     )
     lines = result.stdout.splitlines()
-    expected = ["typecheck"]
-    if failure != "typecheck":
+    expected = []
+    if failure != "compiler-identity":
+        expected.append("typecheck:packages")
+    if failure not in {"compiler-identity", "typecheck:packages"}:
+        expected.append("typecheck:app")
+    if failure in {"none", "build:dist"}:
         expected.append("build:dist")
     assert result.returncode == code, result.stderr
     anchors = [line for line in result.stderr.splitlines() if line.startswith("NCC_FRONTEND_TYPECHECK_")]
@@ -721,12 +753,13 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         "NCC_FRONTEND_TYPECHECK_BEGIN", "NCC_FRONTEND_TYPECHECK_END",
     ])
     assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
-    config_log = (tmp_path / "config.log").read_text(encoding="utf-8").splitlines()
+    config_log = config_marker.read_text(encoding="utf-8").splitlines()
     expected_config = [
-        "typecheck=--no-experimental-webstorage --max-old-space-size=4096 --require=/toolchain/native-v8-observer.cjs"
-        "|asyncpreemptoff=1,gctrace=1,scavtrace=1|fixture-go-gc|fixture-go-memory",
+        f"{phase}=--no-experimental-webstorage --max-old-space-size=4096"
+        "|fixture-bundle-setting|asyncpreemptoff=1|fixture-go-gc|fixture-go-memory"
+        for phase in expected if phase.startswith("typecheck:")
     ]
-    if failure != "typecheck":
+    if "build:dist" in expected:
         expected_config.append("build:dist=fixture-bundle-setting|asyncpreemptoff=1|fixture-go-gc|fixture-go-memory")
     assert config_log == expected_config
     assert lines[:len(expected)] == expected
@@ -736,6 +769,45 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         return
     assert lines[len(expected)] == "NCC_FRONTEND_MEMORY before-typecheck 100 200 1 70 20 5"
     assert lines[-1] == f"NCC_FRONTEND_MEMORY {last_checkpoint} 100 200 1 70 20 5"
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("locked", 0), ("wrong-vue", 1), ("wrong-peer", 1),
+    ("missing-vue", 1), ("missing-peer", 1), ("missing-cli", 1),
+    ("malformed-peer", 1),
+])
+def test_stock_typecheck_guard_reads_actual_cli_peer_metadata(tmp_path, case, code) -> None:
+    node = os.environ.get("COMFYUI_TEST_NODE") or shutil.which("node")
+    if node is None:
+        pytest.skip("Node interpreter unavailable for compiler identity test")
+    source = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    begin = source.index("if ! /toolchain/node/bin/node -e", source.index("typecheck_stock() {"))
+    command = source[begin + len("if ! "):source.index("; then", begin)]
+    pinned, evaluate, script, signed_cli = shlex.split(command)
+    assert pinned == "/toolchain/node/bin/node" and evaluate == "-e"
+    assert signed_cli == "/output/frontend/node_modules/vue-tsc/bin/vue-tsc.js"
+    modules = tmp_path / "node_modules"
+    vue = modules / "vue-tsc"
+    compiler = vue / "node_modules" / "typescript"
+    cli = vue / "bin" / "vue-tsc.js"
+    entries = {
+        vue / "package.json": json.dumps({"name": "vue-tsc", "version": "0.0.0" if case == "wrong-vue" else "3.3.11"}),
+        compiler / "package.json": "invalid JSON" if case == "malformed-peer" else json.dumps(
+            {"name": "typescript", "version": "0.0.0" if case == "wrong-peer" else "6.0.3"},
+        ),
+        # Top-level metadata is a decoy. The CLI resolves its nested peer here.
+        modules / "typescript" / "package.json": '{"name":"typescript","version":"6.0.3"}',
+        cli: 'throw new Error("compiler identity check must not run the Vue CLI")',
+        compiler / "lib" / "tsc.js": 'throw new Error("compiler identity check must not run TypeScript")',
+    }
+    missing = {"missing-vue": vue / "package.json", "missing-peer": compiler / "package.json", "missing-cli": cli}
+    for path, data in entries.items():
+        if path != missing.get(case):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data, encoding="utf-8", newline="\n")
+    checked = subprocess.run([node, "-e", script, str(cli)], check=False, capture_output=True, timeout=8)
+    assert checked.returncode == code, checked.stderr
+    assert checked.stdout == b""
 
 
 @pytest.mark.parametrize("memory_stat", [
