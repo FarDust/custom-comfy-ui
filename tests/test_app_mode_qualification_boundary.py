@@ -146,6 +146,11 @@ def test_candidate_cannot_supply_a_host_stdout_command_or_writable_bind() -> Non
         ("build", "false 66 false", "offline-install", "ERR_PNPM_NO_OFFLINE_META", "offline-metadata"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_UNEXPECTED_STORE", "unexpected-store"),
         ("build", "false 72 true", "frontend-typecheck", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
+        (
+            "build", "false 72 false", "frontend-typecheck",
+            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\nELIFECYCLE",
+            "v8-heap-limit",
+        ),
         ("build", "false 69 false", "metadata-handoff", "no supported marker", "unclassified"),
         ("build", "false 69 false", "metadata-handoff", "PNPM_PUBLIC_METADATA_BYTE_LIMIT", "metadata-capacity"),
         ("build", "false 66 false", "offline-install", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "lifecycle"),
@@ -528,7 +533,12 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     for name, content in files.items():
         (cgroup / name).write_text(content, encoding="utf-8")
     guest = source[start:end].replace("/sys/fs/cgroup", '"$FIXTURE_CGROUP"')
-    pnpm = 'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; printf "%s\\n" "$2"; test "$2" != "$FIXTURE_FAIL"; }\n'
+    pnpm = (
+        'pnpm() { test "$1" = run && test "$#" -eq 2 || return 90; '
+        'printf "%s\\n" "$2"; '
+        'printf "%s=%s\\n" "$2" "$PNPM_CONFIG_NODE_OPTIONS" >> "$FIXTURE_CONFIG_LOG"; '
+        'test "$2" != "$FIXTURE_FAIL"; }\n'
+    )
     write_marker = tmp_path / "receipt-write-error"
     emit = (
         'printf() { if test "$FIXTURE_RECEIPT_ERROR" != none && test "$#" -gt 2'
@@ -544,6 +554,8 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
             "FIXTURE_FAIL": failure,
             "FIXTURE_RECEIPT_ERROR": receipt_error,
             "FIXTURE_WRITE_MARKER": str(write_marker),
+            "FIXTURE_CONFIG_LOG": str(tmp_path / "config.log"),
+            "PNPM_CONFIG_NODE_OPTIONS": "fixture-bundle-setting",
         },
         capture_output=True, text=True, check=False, timeout=8,
     )
@@ -551,6 +563,11 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     expected = ["typecheck"] if failure == "typecheck" else ["typecheck", "build:dist"]
     assert result.returncode == code, result.stderr
     assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
+    config_log = (tmp_path / "config.log").read_text(encoding="utf-8").splitlines()
+    expected_config = ["typecheck=--no-experimental-webstorage --max-old-space-size=4096"]
+    if failure != "typecheck":
+        expected_config.append("build:dist=fixture-bundle-setting")
+    assert config_log == expected_config
     assert lines[:len(expected)] == expected
     assert write_marker.is_file() == (receipt_error != "none")
     if receipt_error != "none":

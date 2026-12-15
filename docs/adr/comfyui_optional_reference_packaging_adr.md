@@ -283,6 +283,15 @@ are advisory.
 A process can emit a matching marker, and a whole-container OOM can leave
 none. Use Docker's OOM state as the primary evidence of a cgroup kill.
 
+Scope a 4 GiB V8 old-space limit to the original typecheck command. The
+upstream workspace default is 8 GiB, beyond the sandbox's 6 GiB total.
+A scoped pnpm setting takes precedence over that workspace default while
+preserving its webstorage flag. It applies to the stock declaration build
+and the Node portion of the application typecheck. The application checker
+also uses an in-process Go bridge with a separate native heap. The Vite
+bundle keeps the upstream options. Verify the complete typecheck and bundle
+under the same sandbox limits before treating this as an OOM remedy.
+
 The lock-pinned `ffmpeg-static@5.3.0` lifecycle expects an FFmpeg binary from
 release `b6.1.1`. The previous connected fetch performed that download.
 Prepare its pinned Linux x64 asset as data. Verify its compressed hash before
