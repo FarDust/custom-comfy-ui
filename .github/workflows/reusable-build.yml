@@ -219,9 +219,14 @@ jobs:
             echo "::error::Existing tag digest '${existing_digest}' is not a valid sha256 digest." >&2
             exit 1
           fi
-          docker pull "${BASE_NAME}@${existing_digest}" >/dev/null
+          # Read the label from the manifest and config blob only. A `docker pull` here
+          # transfers every layer and is billed as registry egress.
+          # As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
           local rev
-          rev="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${BASE_NAME}@${existing_digest}")"
+          if ! rev="$(uv run --script scripts/image_revision.py "${BASE_NAME}@${existing_digest}")"; then
+            echo "::error::Cannot read the revision label of existing tag digest ${existing_digest}; refusing to overwrite." >&2
+            exit 1
+          fi
           if [ "$rev" != "$COMMIT_SHA" ]; then
             echo "::error::Existing immutable tag at ${existing_digest} has revision '${rev}', expected '${COMMIT_SHA}'; refusing to overwrite." >&2
             exit 1

@@ -220,6 +220,28 @@ and Qwen in `diffusion_models/`, `text_encoders/`, `vae/`, and optionally `model
 The image declares node support while leaving weight choice, licensing, storage,
 and GPU admission to the consuming installation.
 
+## Registry egress
+
+Artifact Registry bills internet egress for every layer a CI runner pulls, and a
+ComfyUI image is more than 10 GiB. December 2026 spend showed that pulls made only
+to read metadata, or to run work that fails early, dominate the registry bill.
+
+Decision: workflows read image metadata (the `org.opencontainers.image.revision`
+label of an existing immutable tag) with `scripts/image_revision.py`, which runs
+`docker buildx imagetools inspect` and transfers the manifest and config blob only.
+A pull stays for steps that run the image or build `FROM` it, and each such step is
+declared with its reason in `tests/test_registry_egress_guard.py`, so a new pull
+needs a reviewed reason.
+
+Alternatives: pulling and then reading the label locally (rejected: transfers all
+layers); `skopeo` or `crane` (rejected: an extra tool to install when buildx is
+already on the runner); the Artifact Registry REST API (rejected: credential
+plumbing for a value the registry client already reads).
+
+Consequences: resuming an immutable tag costs kilobytes instead of the image size.
+Verification: `tests/test_registry_egress_guard.py` covers single-image and index
+results, a missing label, unreadable metadata, timeouts and digest-only references.
+
 ## Core 0.48.0 qualification
 
 Both variants use the [upstream v0.48.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.48.0), which also pins Manager 4.6, Frontend 1.61.13, Comfy AIMDO 0.6.2, and Comfy Kitchen 0.2.43. The PyPI releases publish Linux x86-64 wheels usable on Python 3.12 for both native packages. Core does not request the optional CUDA 13 cuBLAS extra. The image checks installed versions after resolution and retains the existing PyTorch CUDA 12.8 pins. Manager 4.6 includes fixes to keep installed Torch builds when managing node packs. The build still uses the paired upstream requirement, with no install or update hook added.
