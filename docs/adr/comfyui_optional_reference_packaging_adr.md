@@ -397,6 +397,27 @@ pnpm lock and the same offline install.
 [Exact pnpm fetch implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/cli/src/cli_args/fetch.rs) ·
 [FFmpeg asset release](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1).
 
+### Typecheck memory budget (supersedes the 4 GiB limit and 6 GiB sandbox above)
+
+Hosted runs 49437813401 through 49459698170 failed the stock application
+check with a V8 heap limit after the declarations phase passed, with about
+4.4 GB anonymous memory under the 4 GiB setting. The earlier limit, chosen to
+fit the 6 GiB sandbox, was the cause: this change introduced it, because the
+upstream workspace default of 8 GiB was the working configuration.
+
+Measured on the pinned frontend commit with Node 26.8.2 and the locked
+vue-tsc 3.3.11, an 8 GiB old-space limit completes
+`vue-tsc --noEmit --project tsconfig.json` with exit 0 in 1 minute 44 seconds.
+The peak resident set was 6,792,096 KiB (about 6.5 GiB), above the previous
+6 GiB sandbox. Restore the upstream 8 GiB old-space limit for both stock
+compiler processes and raise the isolated sandbox to 10 GiB memory and swap
+(the hosted runner has about 15.6 GiB). Keep CPU, pid, read-only and capability
+controls unchanged. Alternatives: a smaller heap would reintroduce the failure;
+the native checker was already rejected above; project references would not
+reduce the single-project application graph.
+The pull request tests pin both values. A larger measured need requires a new
+measurement recorded here.
+
 ### Activation and rollback
 
 Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an

@@ -221,7 +221,7 @@ def test_docker_only_probe_keeps_product_sandbox_controls() -> None:
     for commands in (early, production):
         assert "--read-only --cgroupns private --no-healthcheck" in commands
         assert "--cap-drop ALL --security-opt no-new-privileges" in commands
-        assert "--cpus 2 --memory 6g --memory-swap 6g --pids-limit 512" in commands
+        assert "--cpus 2 --memory 10g --memory-swap 10g --pids-limit 512" in commands
         assert "--log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false" in commands
         assert "/tmp:rw,nosuid,nodev,size=512m" in commands
         assert "--entrypoint /bin/sh" in commands
@@ -665,7 +665,7 @@ def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss
         f"20 19 31313 {node} --import /private/path /output/frontend/scripts/vue-tsc-native.ts --noEmit",
         "23 20 999999 unexpected ::error::untrusted",
     ]
-    explicit = f"{node} --no-experimental-webstorage --max-old-space-size=4096"
+    explicit = f"{node} --no-experimental-webstorage --max-old-space-size=8192"
     if mode == "explicit-packages":
         rows.append(f"24 19 134000 {explicit} /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js "
                     "-b /output/frontend/tsconfig.packages.json")
@@ -724,7 +724,7 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         'node() { if test "$1" = -e; then '
         'test "$# $3" = "3 /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js" || return 90; '
         'test "$FIXTURE_FAIL" != compiler-identity; return "$?"; fi; '
-        'test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=4096" && '
+        'test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=8192" && '
         'test "$3" = /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js || return 92; '
         'case "$4" in -b) test "$# $5" = "5 /output/frontend/tsconfig.packages.json" || return 93; '
         'phase=typecheck:packages;; --noEmit) '
@@ -794,7 +794,7 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
     assert [line for line in lines if not line.startswith("NCC_FRONTEND_MEMORY ")] == expected
     config_log = config_marker.read_text(encoding="utf-8").splitlines()
     expected_config = [
-        f"{phase}=--no-experimental-webstorage --max-old-space-size=4096"
+        f"{phase}=--no-experimental-webstorage --max-old-space-size=8192"
         "|fixture-bundle-setting|asyncpreemptoff=1|fixture-go-gc|fixture-go-memory"
         for phase in expected if phase.startswith("typecheck:")
     ]
@@ -975,3 +975,12 @@ def test_verification_seal_rejects_custody_drift_before_copy(tmp_path, case) -> 
         assert not neutral_cwd.exists()
     if case == "version-command-failed":
         assert result.stderr == "pnpm version identity command failed (exit 2)\n"
+
+
+def test_typecheck_memory_budget_covers_the_measured_application_check() -> None:
+    # Measured peak RSS of the stock application check was 6.5 GiB with an 8 GiB old space;
+    # as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+    commands = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
+    assert commands.count("--max-old-space-size=8192") >= 2
+    assert "--max-old-space-size=4096" not in commands
+    assert "--memory 10g --memory-swap 10g" in commands

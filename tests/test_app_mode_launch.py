@@ -136,3 +136,20 @@ def test_missing_packaged_frontend_fails_closed_while_stock_still_starts(
     stock = run_launcher(packaged_runtime, "false")
     assert stock.returncode == 0
     assert json.loads(stock.stdout) == DEFAULT_ARGUMENTS
+
+
+@pytest.mark.parametrize("arguments", [("--",), ("--gpu-only", "--", "--front-end-root", "other"), ("--", "--cpu")])
+def test_argument_separator_fails_when_enabled(
+    packaged_runtime: tuple[Path, Path], arguments: tuple[str, ...],
+) -> None:
+    # An argument after "--" is positional and would hide a frontend override from the checks.
+    result = run_launcher(packaged_runtime, "true", *arguments)
+    assert result.returncode != 0
+    assert not result.stdout
+    assert "requires options before any argument separator" in result.stderr
+
+
+def test_argument_separator_passes_through_unchanged_when_disabled(packaged_runtime: tuple[Path, Path]) -> None:
+    result = run_launcher(packaged_runtime, "false", "--cpu", "--", "positional")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [*DEFAULT_ARGUMENTS, "--cpu", "--", "positional"]

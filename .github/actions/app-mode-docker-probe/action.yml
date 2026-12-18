@@ -137,7 +137,7 @@ runs:
           created="$(probe_pre_receipt "$mode" create 12 docker create --name "$fixture_name" \
             --pull=never --network bridge --read-only --cgroupns private --no-healthcheck \
             --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
-            --cpus 2 --memory 6g --memory-swap 6g --pids-limit 512 \
+            --cpus 2 --memory 10g --memory-swap 10g --pids-limit 512 \
             --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
             --label "io.fardust.comfyui.qa=$owner" \
             --tmpfs /tmp:rw,nosuid,nodev,size=512m \
