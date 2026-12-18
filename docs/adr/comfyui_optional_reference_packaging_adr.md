@@ -397,6 +397,29 @@ pnpm lock and the same offline install.
 [Exact pnpm fetch implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/cli/src/cli_args/fetch.rs) ·
 [FFmpeg asset release](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1).
 
+### Registry egress ordering
+
+Context: December 2026 showed ten consecutive pull-request runs that each pulled
+the stock carrier (more than 10 GiB per matrix job, billed as registry egress)
+and then failed in the frontend typecheck, which does not need the carrier.
+About 98 GiB of egress on one day matched four such runs of two jobs each.
+
+Decision: `app-mode-prepare` pulls the carrier in its last step, after the
+toolchain, the frontend build and the packet assembly, and measures capacity
+there with both exact images loaded. A failure in any earlier check costs no
+carrier egress.
+
+Alternatives: caching the carrier in the Actions cache (rejected: exceeds the
+per-repository cache limit); mirroring the carrier to a registry on the runner's
+own network (a separate owner decision, no spend change here); running the
+frontend build in a job that precedes the matrix (larger restructuring of the
+reviewed action).
+
+Consequences: a passing run still pulls the carrier once per matrix job; only
+failing runs get cheaper. A capacity shortage is detected after the frontend
+build instead of before it. Verification: `tests/test_app_mode_qualification_boundary.py`
+asserts the carrier step is last, follows assembly and measures capacity after the pull.
+
 ### Activation and rollback
 
 Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an

@@ -8,6 +8,8 @@
 
 ### Container fixes
 
+- Pull the stock carrier in the last step of the App Mode preparation action, after the frontend build, so a run that fails earlier no longer transfers the carrier (about 12 GiB of registry egress per matrix job).
+
 - Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin. Run the protected-mask predicate against each locally built PR image.
 
 - Avoid redundant DNS lookups when the origin middleware has already normalized a request to equal host and origin authorities. Both images verify the existing origin decisions during the build.
