@@ -7,9 +7,9 @@ egress. Workflows that only need the manifest or config read it with
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +17,7 @@ from types import ModuleType
 
 import pytest
 import yaml
+from workflow_pull_scan import ci_steps, script_pulls, step_pulls
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -84,6 +85,14 @@ def test_unreadable_or_unlabelled_metadata_fails_explicitly(stdout: str, returnc
         image_revision.read_revision(REF, run=runner(stdout, returncode, "denied"))
 
 
+def test_missing_label_has_its_own_named_error() -> None:
+    with pytest.raises(image_revision.MissingRevisionLabelError):
+        image_revision.read_revision(REF, run=runner(json.dumps(config(None))))
+    with pytest.raises(image_revision.ImageMetadataError) as caught:
+        image_revision.read_revision(REF, run=runner("", 1, "denied"))
+    assert not isinstance(caught.value, image_revision.MissingRevisionLabelError)
+
+
 def test_timeout_is_an_explicit_failure() -> None:
     def run(command, **kwargs):
         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
@@ -100,42 +109,134 @@ def test_reference_must_be_pinned_by_digest_and_never_reaches_the_registry(refer
     assert calls == []
 
 
-def workflow_run_steps(path: Path):
-    document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    for job_name, job in document["jobs"].items():
-        for step in job.get("steps", []):
-            if "run" in step:
-                yield job_name, step.get("name", "<unnamed>"), step["run"]
+# ---- the scanner itself: every pull spelling must be caught (mutation tests) ----------------
 
+@pytest.mark.parametrize(
+    "script",
+    [
+        "docker pull img",
+        "docker image pull img",
+        "echo start && docker pull img",
+        "if docker pull img; then echo ok; fi",
+        "sudo docker pull img",
+        "timeout 240 docker pull --platform linux/amd64 img",
+        "probe_command 150 docker pull img",
+        "FOO=1 docker pull img",
+        "docker --config /tmp/c pull img",
+        "docker compose pull",
+        "docker compose -f stack.yml pull svc",
+        "docker-compose pull",
+        "docker compose up -d",
+        "docker \\\n  pull img",
+        "x=$(docker pull img)",
+        "x=`docker pull img`",
+        "true || docker pull img",
+        "cat f | docker pull img",
+        "docker run --rm img",
+        "docker create img",
+        "docker run --pull=always img",
+        "docker build --pull .",
+        "docker buildx build --pull -t t .",
+        "echo \"it's\" ; docker pull img",
+        "docker pull 'unbalanced",
+        "podman pull img",
+    ],
+)
+def test_scanner_detects_every_pull_variant(script: str) -> None:
+    assert script_pulls(script), script
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "echo 'docker pull img'",
+        "# docker pull img",
+        "jq -e '.body | contains(\"docker pull \" + $x)' f",
+        "docker create --pull=never img",
+        "docker run --pull never img",
+        "docker buildx imagetools inspect img --format '{{json .Image}}'",
+        "docker image inspect x",
+        "docker tag a b && docker push b",
+        "docker buildx build --load -t t .",
+        "docker compose config",
+        "printf '%s\\n' docker pull",
+    ],
+)
+def test_scanner_ignores_text_and_metadata_commands(script: str) -> None:
+    assert script_pulls(script) == [], script
+
+
+def test_build_push_action_pull_true_is_a_pull() -> None:
+    assert step_pulls({"uses": "docker/build-push-action@abc", "with": {"pull": True}}) == ["build-push-action pull: true"]
+    assert step_pulls({"uses": "docker/build-push-action@abc", "with": {"pull": "true"}}) == ["build-push-action pull: true"]
+    assert step_pulls({"uses": "docker/build-push-action@abc", "with": {"push": False}}) == []
+
+
+def test_a_mutated_workflow_file_fails_the_declaration_check(tmp_path: Path) -> None:
+    mutated = tmp_path / "mutated.yml"
+    mutated.write_text(
+        yaml.safe_dump({"jobs": {"j": {"steps": [{"name": "Read label", "run": "set -e\nfoo && sudo docker pull img\n"}]}}}),
+        encoding="utf-8",
+    )
+    assert [step_pulls(step) for step in ci_steps(mutated)] == [["pull"]]
+
+
+# ---- the repository's CI files ---------------------------------------------------------------
 
 # Pulls that need the image content (the pulled image is run or used as a build base).
 # Each entry names the reason; a pull whose result is only inspected is not allowed.
 PULL_ALLOWLIST = {
     ("app-mode-r4-candidate.yml", "Assemble the local-only image from the signed carrier"): "builds the candidate FROM the carrier",
 }
-# A pull in command position: start of a line, optionally behind `timeout N`, `probe_command N`.
-# Comments and quoted text (a jq filter that mentions the command) do not count.
-PULL = re.compile(r"^\s*(?:(?:timeout|probe_command)\s+\d+\s+)?docker\s+(?:image\s+)?pull\b", re.MULTILINE)
+# Scripts that pull inside Python (a workflow step only calls them), with the reason.
+SCRIPT_PULL_ALLOWLIST = {
+    "verify_protected_mask_hosted.py": "runs the pinned base image to verify the mounted predicate; called by protected-mask-cpu.yml",
+}
+CI_FILES = sorted([*WORKFLOWS.glob("*.yml"), *(REPO_ROOT / ".github" / "actions").glob("*/action.yml")])
 
 
 def test_reusable_publish_reads_the_label_without_pulling_layers() -> None:
-    steps = {name: run for _, name, run in workflow_run_steps(WORKFLOWS / "reusable-build.yml")}
+    steps = {step["name"]: step for step in ci_steps(WORKFLOWS / "reusable-build.yml") if "name" in step}
     push = steps["Push smoke-verified immutable image or resume verified commit digest"]
-    assert not PULL.search(push)
-    assert "docker pull" not in re.sub(r"(?m)^\s*#.*$", "", push)
-    assert "scripts/image_revision.py" in push
-    assert 'scripts/image_revision.py "${BASE_NAME}@${existing_digest}"' in push
-    names = [n for _, n, _ in workflow_run_steps(WORKFLOWS / "reusable-build.yml")]
+    assert step_pulls(push) == []
+    assert 'scripts/image_revision.py "${BASE_NAME}@${existing_digest}"' in push["run"]
+    names = list(steps)
     assert names.index("Verify candidate image runtime and CPU HTTP startup before push") < names.index(
         "Push smoke-verified immutable image or resume verified commit digest"
     ), "uv is installed before the push step that runs the metadata reader"
 
 
-@pytest.mark.parametrize("workflow", sorted(WORKFLOWS.glob("*.yml")), ids=lambda p: p.name)
-def test_workflow_pulls_are_declared_with_the_reason_the_layers_are_needed(workflow: Path) -> None:
-    for _, step_name, run in workflow_run_steps(workflow):
-        if PULL.search(run):
-            assert (workflow.name, step_name) in PULL_ALLOWLIST, (
-                f"{workflow.name}: step {step_name!r} pulls an image; read metadata with "
+@pytest.mark.parametrize("path", CI_FILES, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_workflow_pulls_are_declared_with_the_reason_the_layers_are_needed(path: Path) -> None:
+    for step in ci_steps(path):
+        if step_pulls(step):
+            key = (path.name, step.get("name", "<unnamed>"))
+            assert key in PULL_ALLOWLIST, (
+                f"{path.name}: step {key[1]!r} pulls an image ({step_pulls(step)}); read metadata with "
                 "scripts/image_revision.py or declare why the layers are needed in PULL_ALLOWLIST"
             )
+
+
+def test_every_allowlisted_pull_still_exists() -> None:
+    present = {(p.name, s.get("name", "<unnamed>")) for p in CI_FILES for s in ci_steps(p) if step_pulls(s)}
+    assert set(PULL_ALLOWLIST) <= present, f"stale allowlist entries: {set(PULL_ALLOWLIST) - present}"
+
+
+def _pulls_in_python(path: Path) -> bool:
+    """True when the script builds an argv list that contains the literal "pull"."""
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) > 1:
+            if any(isinstance(e, ast.Constant) and e.value == "pull" for e in node.elts):
+                return True
+    return False
+
+
+@pytest.mark.parametrize("script", sorted((REPO_ROOT / "scripts").glob("*.py")), ids=lambda p: p.name)
+def test_python_scripts_pull_only_when_declared(script: Path) -> None:
+    if _pulls_in_python(script):
+        assert script.name in SCRIPT_PULL_ALLOWLIST, f"{script.name} builds a docker pull argv; declare why in SCRIPT_PULL_ALLOWLIST"
+
+
+def test_script_allowlist_entries_still_pull() -> None:
+    for name in SCRIPT_PULL_ALLOWLIST:
+        assert _pulls_in_python(REPO_ROOT / "scripts" / name), name

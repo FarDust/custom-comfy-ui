@@ -34,6 +34,10 @@ class ImageMetadataError(RuntimeError):
     """The registry metadata could not be read or does not carry the label."""
 
 
+class MissingRevisionLabelError(ImageMetadataError):
+    """The image config was read but carries no revision label."""
+
+
 def inspect_command(reference: str) -> list[str]:
     """Command that prints the image config JSON (manifest and config blob only)."""
     return ["docker", "buildx", "imagetools", "inspect", reference, "--format", "{{json .Image}}"]
@@ -57,7 +61,7 @@ def revision_from_config(config: dict[str, Any]) -> str:
     labels = (config.get("config") or {}).get("Labels") or {}
     revision = labels.get(REVISION_LABEL)
     if not isinstance(revision, str) or not revision:
-        raise ImageMetadataError(f"image config has no {REVISION_LABEL} label")
+        raise MissingRevisionLabelError(f"image config has no {REVISION_LABEL} label")
     return revision
 
 

@@ -230,8 +230,14 @@ Decision: workflows read image metadata (the `org.opencontainers.image.revision`
 label of an existing immutable tag) with `scripts/image_revision.py`, which runs
 `docker buildx imagetools inspect` and transfers the manifest and config blob only.
 A pull stays for steps that run the image or build `FROM` it, and each such step is
-declared with its reason in `tests/test_registry_egress_guard.py`, so a new pull
-needs a reviewed reason.
+declared with its reason in `tests/test_registry_egress_guard.py` (workflow steps)
+or in its script allowlist (the protected-mask verifier pulls inside Python), so a
+new pull needs a reviewed reason. `tests/workflow_pull_scan.py` finds pulls by
+parsing the workflow YAML and tokenizing each script (chained commands, `sudo`,
+`compose pull`, containers started without `--pull never`, `--pull` build flags,
+`build-push-action` `pull: true`); mutation cases in the test prove each spelling fails.
+The metadata reader was checked against three real registry images: a single
+manifest, a multi-arch index, and an image without the label (explicit named error).
 
 Alternatives: pulling and then reading the label locally (rejected: transfers all
 layers); `skopeo` or `crane` (rejected: an extra tool to install when buildx is
