@@ -374,6 +374,18 @@ the application through the derived configuration. This validates the
 design-system boundary. Full diagnostic parity and cold memory qualification
 require separate evidence.
 
+The strict closure has two additional declaration roots. VueUse's published
+types reference the Web Bluetooth globals from its locked
+`@types/web-bluetooth@0.0.21` dependency. Reka UI 2.11.0 imports
+`DayOfWeek` from `@internationalized/date` 3.12.2 and forwards it to
+`getDayOfWeek`. Adobe exposes the weekday domain through that function
+signature. The compile-only adapter derives the alias from the signature
+and verifies that Reka and the adapter resolve the same declaration.
+A pin change requires rechecking the adapter. Keep `skipLibCheck: false`,
+the frozen lock and the original runtime exports.
+[Adobe source](https://github.com/adobe/react-spectrum/blob/791377f0ad2093fb6ad36582e403289f13b0376b/packages/%40internationalized/date/src/queries.ts) ·
+[Reka source](https://github.com/unovue/reka-ui/blob/4dc1a2304e95fb97d642f24d8419359bfc3d2e85/packages/core/src/date/calendar.ts).
+
 Resolve both phases through the installed `vue-tsc` 3.3.11 and TypeScript
 6.0.3 inputs from the verified frozen lock, with the pinned Node interpreter.
 Read the identity from the actual CLI and its resolved TypeScript peer with

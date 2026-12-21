@@ -75,6 +75,7 @@ runs:
         action="$GITHUB_WORKSPACE/.github/actions/app-mode-prepare"
         cp "$action/check-declarations.sh" "$action/check-reference-outputs.cjs" \
           "$action/declaration-guard.cjs" "$action/design-system-export-inventory.json" "$work/toolchain/app-mode-typecheck/"
+        cp "$action/date-closure-compat.d.mts" "$work/toolchain/app-mode-typecheck/"
         export DOCKER_CONFIG="$work/toolchain-docker"
         stock="${CARRIER_INPUT:-${CARRIER:-}}"
         [[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]

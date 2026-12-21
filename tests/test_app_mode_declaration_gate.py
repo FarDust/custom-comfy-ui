@@ -38,6 +38,12 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     assert verify["run"].index('= "$FRONTEND_PRODUCT_TREE"') < verify["run"].index(patch.name)
     assert verify["run"].index(patch.name) < verify["run"].index('= "$FRONTEND_TREE"')
     assert GATE.name in prepare["run"]
+    compat = ACTION_ROOT / "date-closure-compat.d.mts"
+    assert compat.name in prepare["run"]
+    assert "NonNullable<Parameters<typeof getDayOfWeek>[2]>" in compat.read_text(encoding="utf-8")
+    guard = (ACTION_ROOT / "declaration-guard.cjs").read_text(encoding="utf-8")
+    assert "skipLibCheck: false" in guard
+    assert "files: [...snapshot.map(([file]) => file), ...dependencies]" in guard
     declaration_phase = offline["run"].split("stock_package_declarations() {", 1)[1].split("typecheck_stock() {", 1)[0]
     assert declaration_phase.index("check-reference-outputs.cjs") < declaration_phase.index("-b /output/frontend/tsconfig.packages.json")
     assert "/output/frontend --allow-package-generated" in declaration_phase
