@@ -49,5 +49,5 @@ stage closure-check vue --project "$closure" --noEmit
 stage baseline-members members "$frontend/tsconfig.json" baseline
 stage application-members members "$consumer" consumer
 stage guard-consumer guard consumer "$scratch/consumer.txt" "$scratch/baseline.txt"
-stage application-check vue --noEmit --project "$consumer" --tsBuildInfoFile "$scratch/application.tsbuildinfo"
+stage application-check /bin/sh "$tools/check-application-projects.sh" "$frontend" "$scratch" "$node"
 stage guard-readback guard consumer "$scratch/consumer.txt" "$scratch/baseline.txt"

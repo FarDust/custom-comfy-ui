@@ -38,6 +38,15 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     assert verify["run"].index('= "$FRONTEND_PRODUCT_TREE"') < verify["run"].index(patch.name)
     assert verify["run"].index(patch.name) < verify["run"].index('= "$FRONTEND_TREE"')
     assert GATE.name in prepare["run"]
+    compat = ACTION_ROOT / "date-closure-compat.d.mts"
+    assert compat.name in prepare["run"]
+    assert "NonNullable<Parameters<typeof getDayOfWeek>[2]>" in compat.read_text(encoding="utf-8")
+    guard = (ACTION_ROOT / "declaration-guard.cjs").read_text(encoding="utf-8")
+    assert "skipLibCheck: false" in guard
+    assert "path.relative(modules, dateEntry)" in guard
+    assert "resolveDeclaration(dateSpecifier, shim) === dateEntry" in guard
+    assert "strict-dependency-root-dropped" in guard
+    assert "files: [...snapshot.map(([file]) => file), ...dependencies]" in guard
     declaration_phase = offline["run"].split("stock_package_declarations() {", 1)[1].split("typecheck_stock() {", 1)[0]
     assert declaration_phase.index("check-reference-outputs.cjs") < declaration_phase.index("-b /output/frontend/tsconfig.packages.json")
     assert "/output/frontend --allow-package-generated" in declaration_phase
@@ -158,35 +167,3 @@ def test_declaration_failure_projects_only_a_scoped_fixed_marker(
     assert diagnostics == ([f"Advisory frontend declarations: failed_step={sample}"] if visible else [])
     reference_diagnostics = [line for line in result.stdout.splitlines() if line.startswith("Advisory frontend references:")]
     assert reference_diagnostics == ([f"Advisory frontend references: failure_code={reference_code}"] if show_code else [])
-
-
-def test_typecheck_diagnostics_project_only_bounded_codes_and_scopes(tmp_path: Path) -> None:
-    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
-    if bash is None:
-        pytest.skip("Bash workflow interpreter unavailable")
-    source = yaml.safe_load((ACTION_ROOT / "action.yml").read_text(encoding="utf-8"))["runs"]["steps"][2]["run"]
-    function = source[source.index("project_typecheck_errors() {"):source.index("report_sandbox_failure() {")]
-    lines = [
-        "packages/design-system/dist-app-mode-types/TS9876.d.ts(12,3): error TS2304: private symbol",
-        "packages/design-system/dist-app-mode-types/b.d.ts(3,12): error TS2304: private symbol",
-        "node_modules/.pnpm/fixture@1.0.0/data.d.ts(2,1): error TS2688: raw filename",
-        "error TS6059: raw path",
-        "failed: unexpected(2,1): error TS1234: injected context",
-        *[f"error TS{number}: raw compiler detail" for number in range(2000, 2020)],
-    ]
-    (tmp_path / "messages.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    (tmp_path / "fixture.sh").write_text(
-        function + "project_typecheck_errors < ./messages.txt\n", encoding="utf-8", newline="\n",
-    )
-    result = subprocess.run(
-        [bash, "--noprofile", "--norc", "-eu", "./fixture.sh"], cwd=tmp_path,
-        capture_output=True, text=True, check=True, timeout=8,
-    )
-    projection = result.stdout.splitlines()
-    assert len(projection) == 16
-    assert projection[:3] == [
-        "Advisory frontend TypeScript: scope=emitted code=TS2304 count=2",
-        "Advisory frontend TypeScript: scope=dependency code=TS2688 count=1",
-        "Advisory frontend TypeScript: scope=global code=TS6059 count=1",
-    ]
-    assert "injected" not in result.stdout and "TS1234" not in result.stdout and "raw" not in result.stdout

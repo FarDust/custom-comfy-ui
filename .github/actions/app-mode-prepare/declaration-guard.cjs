@@ -112,6 +112,45 @@ function readRoutes(root, packageRoot, ts, options, inventory, declarations) {
   return { expected, edges }
 }
 
+function strictDependencyRoots(root, packageRoot, scratch, ts, options) {
+  const designManifest = path.join(packageRoot, 'package.json')
+  const fromDesign = createRequire(designManifest)
+  const fromVueUse = createRequire(canonicalUnder(root, fromDesign.resolve('@vueuse/core/package.json')))
+  const bluetoothManifest = canonicalUnder(root, fromVueUse.resolve('@types/web-bluetooth/package.json'))
+  const bluetoothPackage = json(bluetoothManifest)
+  expect(bluetoothPackage.name === '@types/web-bluetooth' && bluetoothPackage.version === '0.0.21' &&
+    bluetoothPackage.types === 'index.d.ts', 'bluetooth-ambient-pin-drift')
+  const bluetooth = canonicalUnder(root, path.join(path.dirname(bluetoothManifest), bluetoothPackage.types))
+
+  function resolveDeclaration(specifier, importer) {
+    const resolution = ts.resolveModuleName(specifier, importer, options, ts.sys, undefined, undefined,
+      ts.ModuleKind.ESNext).resolvedModule
+    expect(resolution && declaration.test(resolution.resolvedFileName), 'strict-dependency-resolution-failed')
+    return canonicalUnder(root, resolution.resolvedFileName)
+  }
+
+  // Match the same public date declaration seen by Reka. The adapter only participates in the strict closure.
+  const rekaEntry = resolveDeclaration('reka-ui', designManifest)
+  const rekaDirectory = path.dirname(rekaEntry)
+  const rekaPackage = json(path.join(rekaDirectory, '../package.json'))
+  expect(rekaPackage.name === 'reka-ui' && rekaPackage.version === '2.11.0', 'reka-declaration-pin-drift')
+  const rekaDateUser = canonicalUnder(root, path.join(rekaDirectory, 'index2.d.ts'))
+  const dateEntry = resolveDeclaration('@internationalized/date', rekaDateUser)
+  const datePackage = json(path.resolve(path.dirname(dateEntry), '../../../package.json'))
+  expect(datePackage.name === '@internationalized/date' && datePackage.version === '3.12.2', 'date-declaration-pin-drift')
+
+  const modules = path.join(root, 'node_modules')
+  expect(fs.realpathSync(modules) === modules, 'strict-dependency-root-not-physical')
+  const shim = path.join(modules, path.basename(scratch) + '-date-compat.d.mts')
+  const dateSpecifier = './' + path.relative(modules, dateEntry).replaceAll(path.sep, '/').replace(/\.d\.ts$/, '.js')
+  expect(resolveDeclaration(dateSpecifier, shim) === dateEntry, 'date-compatibility-module-drift')
+  const template = readText(path.join(__dirname, 'date-closure-compat.d.mts'))
+  const bareSpecifier = "'@internationalized/date'"
+  expect(template.split(bareSpecifier).length === 3, 'date-compatibility-template-drift')
+  fs.writeFileSync(shim, template.replaceAll(bareSpecifier, JSON.stringify(dateSpecifier)), { flag: 'wx' })
+  return [bluetooth, shim]
+}
+
 function prepare(root, packageRoot, inventoryPath, scratch, fixture) {
   const fromVue = createRequire(fs.realpathSync(path.join(root, 'node_modules/vue-tsc/bin/vue-tsc.js')))
   const ts = fromVue('typescript')
@@ -125,14 +164,15 @@ function prepare(root, packageRoot, inventoryPath, scratch, fixture) {
   const declarations = declarationInventory(packageRoot)
   const { expected, edges } = readRoutes(root, packageRoot, ts, options, inventory, declarations)
   const snapshot = [...declarations].sort(([left], [right]) => left.localeCompare(right))
-  write(path.join(scratch, 'inventory.json'), { expected, declarations: snapshot })
+  const dependencies = fixture ? [] : strictDependencyRoots(root, packageRoot, scratch, ts, options)
+  write(path.join(scratch, 'inventory.json'), { expected, declarations: snapshot, strictRoots: dependencies })
   write(path.join(scratch, 'strict-closure.json'), {
     extends: path.join(root, 'tsconfig.app-mode-declarations.json'),
     compilerOptions: {
       types: [], noEmit: true, skipLibCheck: false, noUncheckedSideEffectImports: true,
       tsBuildInfoFile: path.join(scratch, 'closure-check.tsbuildinfo'),
     },
-    include: [], exclude: [], files: snapshot.map(([file]) => file),
+    include: [], exclude: [], files: [...snapshot.map(([file]) => file), ...dependencies],
   })
   return { routeCount: expected.length, importerEdges: edges, emittedDeclarations: declarations.size }
 }
@@ -156,6 +196,7 @@ function membership(root, packageRoot, scratch, listing, mode, baselineListing) 
   if (mode === 'closure') {
     for (const file of files) expect(declaration.test(file), 'transitive-implementation-reentry')
     for (const file of emitted.keys()) expect(files.has(file), 'declaration-closure-dropped-root')
+    for (const file of inputs.strictRoots) expect(files.has(file), 'strict-dependency-root-dropped')
   }
   for (const file of files) {
     if (below(packageRoot, file)) expect(emitted.has(file), 'design-system-source-fallback')
