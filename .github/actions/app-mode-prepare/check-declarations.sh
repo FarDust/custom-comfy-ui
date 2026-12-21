@@ -19,21 +19,29 @@ guard() {
   shift
   node_check "$tools/declaration-guard.cjs" "$mode" "$frontend" "$scratch" "$@"
 }
+stage() {
+  label="$1"
+  shift
+  "$@" || {
+    status=$?
+    (printf 'NCC_FRONTEND_DECLARATION_FAILURE %s\n' "$label" >&2) || :
+    return "$status"
+  }
+}
 members() {
   vue --project "$1" --listFilesOnly --tsBuildInfoFile "$scratch/$2.tsbuildinfo" > "$scratch/$2.txt"
 }
 
 # Validate the upstream declarations before checking the full Vue application.
-node_check "$tools/check-reference-outputs.cjs" "$frontend"
-vue --project "$design/tsconfig.build.json" --emitDeclarationOnly --noEmitOnError \
+stage producer vue --project "$design/tsconfig.build.json" --emitDeclarationOnly --noEmitOnError \
   --outDir "$design/dist-app-mode-types" --tsBuildInfoFile "$scratch/producer.tsbuildinfo"
-guard prepare "$tools/design-system-export-inventory.json"
+stage guard-prepare guard prepare "$tools/design-system-export-inventory.json"
 closure="$scratch/strict-closure.json"
-members "$closure" closure
-guard closure "$scratch/closure.txt"
-vue --project "$closure" --noEmit
-members "$frontend/tsconfig.json" baseline
-members "$consumer" consumer
-guard consumer "$scratch/consumer.txt" "$scratch/baseline.txt"
-vue --noEmit --project "$consumer" --tsBuildInfoFile "$scratch/application.tsbuildinfo"
-guard consumer "$scratch/consumer.txt" "$scratch/baseline.txt"
+stage closure-members members "$closure" closure
+stage guard-closure guard closure "$scratch/closure.txt"
+stage closure-check vue --project "$closure" --noEmit
+stage baseline-members members "$frontend/tsconfig.json" baseline
+stage application-members members "$consumer" consumer
+stage guard-consumer guard consumer "$scratch/consumer.txt" "$scratch/baseline.txt"
+stage application-check vue --noEmit --project "$consumer" --tsBuildInfoFile "$scratch/application.tsbuildinfo"
+stage guard-readback guard consumer "$scratch/consumer.txt" "$scratch/baseline.txt"

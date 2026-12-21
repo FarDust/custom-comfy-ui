@@ -331,6 +331,14 @@ runs:
               else bad_stock = 1;
               next;
             }
+            /^NCC_FRONTEND_DECLARATION_FAILURE/ {
+              if ($1 == "NCC_FRONTEND_DECLARATION_FAILURE" && NF == 2 && begins == 1 && !ends &&
+                  ((stock_active == 2 && $2 == "reference-audit") ||
+                   (stock_active == 3 && $2 ~ /^(producer|guard-prepare|closure-members|guard-closure|closure-check|baseline-members|application-members|guard-consumer|application-check|guard-readback)$/))) {
+                declaration_failure = $2; declaration_failure_count++;
+              } else bad_declaration_failure = 1;
+              next;
+            }
             begins != 1 || ends { next }
             $0 == "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork" { native++; next }
             /^NCC_FRONTEND_V8_OBSERVER/ {
@@ -396,6 +404,9 @@ runs:
               else if (stock_complete)
                 printf "Advisory frontend stock phase: observed=%s status=completed\n", label[stock_complete];
               else print "Advisory frontend stock phase: observed=unknown";
+              if (begins == 1 && ends <= 1 && !torn && !bad_stock && stock_failed &&
+                  declaration_failure_count == 1 && !bad_declaration_failure)
+                printf "Advisory frontend declarations: failed_step=%s\n", declaration_failure;
             }'
         }
         report_typecheck_attribution() {
@@ -792,12 +803,21 @@ runs:
             (printf "NCC_FRONTEND_STOCK_PHASE %s %s\n" "$stock_step" "$stock_outcome" >&2) || :
             exit "$stock_status"
           )
+          stock_package_declarations() {
+            # The cold output audit must run before the compiler creates those outputs.
+            /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
+              /toolchain/app-mode-typecheck/check-reference-outputs.cjs /output/frontend || {
+                reference_status=$?
+                (printf "%s\n" "NCC_FRONTEND_DECLARATION_FAILURE reference-audit" >&2) || :
+                return "$reference_status"
+              }
+            /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
+              /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js -b /output/frontend/tsconfig.packages.json
+          }
           typecheck_stock() {
-            # Keep the signed package build and use the Vue CLI stock app
-            # checker, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+            # Use the locked Vue CLI, as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
             stock_phase identity stock_identity &&
-            stock_phase declarations /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
-              /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js -b /output/frontend/tsconfig.packages.json &&
+            stock_phase declarations stock_package_declarations &&
             stock_phase application /bin/sh /toolchain/app-mode-typecheck/check-declarations.sh /output/frontend /output /toolchain/node/bin/node
           }
           (printf "%s\n" "NCC_FRONTEND_TYPECHECK_BEGIN" >&2) || :

@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTION_ROOT = ROOT / ".github/actions/app-mode-prepare"
 GATE = ACTION_ROOT / "check-declarations.sh"
 ORDER = (
-    "reference",
     "producer",
     "prepare",
     "closure-list",
@@ -39,6 +38,10 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     assert verify["run"].index('= "$FRONTEND_PRODUCT_TREE"') < verify["run"].index(patch.name)
     assert verify["run"].index(patch.name) < verify["run"].index('= "$FRONTEND_TREE"')
     assert GATE.name in prepare["run"]
+    declaration_phase = offline["run"].split("stock_package_declarations() {", 1)[1].split("typecheck_stock() {", 1)[0]
+    assert declaration_phase.index("check-reference-outputs.cjs") < declaration_phase.index("-b /output/frontend/tsconfig.packages.json")
+    assert "stock_phase declarations stock_package_declarations" in offline["run"]
+    assert "check-reference-outputs.cjs" not in GATE.read_text(encoding="utf-8")
     assert '--mount "type=bind,source=$work/toolchain,target=/toolchain,readonly"' in offline["run"]
     assert offline["run"].index("stock_phase application /bin/sh") < offline["run"].index("pnpm run build:dist")
     assert 'application_args:["--noEmit","--project","tsconfig.app-mode-declarations.json"]' in assembly["run"]
@@ -63,7 +66,6 @@ set -eu
 test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=4096"
 shift 2
 case "$1" in
-  */check-reference-outputs.cjs) phase=reference ;;
   */declaration-guard.cjs)
     case "$2" in
       prepare) phase=prepare ;;
@@ -104,3 +106,43 @@ test "$phase" != "$FAULT" || exit 42
     trace = (tmp_path / "trace").read_text(encoding="utf-8").splitlines()
     expected = ORDER[: ORDER.index(fault) + 1] if fault else ORDER
     assert tuple(trace) == expected
+    marker = {"producer": "producer", "closure-guard": "guard-closure",
+              "consumer-guard": "guard-consumer", "app-check": "application-check"}
+    assert result.stderr.splitlines() == ([f"NCC_FRONTEND_DECLARATION_FAILURE {marker[fault]}"] if fault else [])
+
+
+@pytest.mark.parametrize(("stage", "sample", "visible"), [
+    ("declarations", "reference-audit", True),
+    ("application", "application-check", True),
+    ("application", "reference-audit", False),
+    ("application", "guard-consumer injected-text", False),
+])
+def test_declaration_failure_projects_only_a_scoped_fixed_marker(
+    tmp_path: Path, stage: str, sample: str, visible: bool,
+) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    source = yaml.safe_load((ACTION_ROOT / "action.yml").read_text(encoding="utf-8"))["runs"]["steps"][2]["run"]
+    function = source[source.index("native_typecheck_marker() {"):source.index("report_typecheck_attribution() {")]
+    lines = ["NCC_FRONTEND_TYPECHECK_BEGIN",
+             "NCC_FRONTEND_STOCK_PHASE identity started", "NCC_FRONTEND_STOCK_PHASE identity completed",
+             "NCC_FRONTEND_STOCK_PHASE declarations started"]
+    if stage == "application":
+        lines += ["NCC_FRONTEND_STOCK_PHASE declarations completed", "NCC_FRONTEND_STOCK_PHASE application started"]
+    lines += [f"NCC_FRONTEND_DECLARATION_FAILURE {sample}",
+              f"NCC_FRONTEND_STOCK_PHASE {stage} failed", "NCC_FRONTEND_TYPECHECK_END"]
+    (tmp_path / "messages.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    (tmp_path / "fixture.sh").write_text(
+        function + "native_typecheck_marker < ./messages.txt\n", encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-eu", "./fixture.sh"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=8,
+    )
+    diagnostics = [line for line in result.stdout.splitlines() if line.startswith("Advisory frontend declarations:")]
+    assert diagnostics == ([f"Advisory frontend declarations: failed_step={sample}"] if visible else [])
