@@ -142,8 +142,12 @@ function strictDependencyRoots(root, packageRoot, scratch, ts, options) {
   const modules = path.join(root, 'node_modules')
   expect(fs.realpathSync(modules) === modules, 'strict-dependency-root-not-physical')
   const shim = path.join(modules, path.basename(scratch) + '-date-compat.d.mts')
-  expect(resolveDeclaration('@internationalized/date', shim) === dateEntry, 'date-compatibility-module-drift')
-  fs.writeFileSync(shim, readText(path.join(__dirname, 'date-closure-compat.d.mts')), { flag: 'wx' })
+  const dateSpecifier = './' + path.relative(modules, dateEntry).replaceAll(path.sep, '/').replace(/\.d\.ts$/, '.js')
+  expect(resolveDeclaration(dateSpecifier, shim) === dateEntry, 'date-compatibility-module-drift')
+  const template = readText(path.join(__dirname, 'date-closure-compat.d.mts'))
+  const bareSpecifier = "'@internationalized/date'"
+  expect(template.split(bareSpecifier).length === 3, 'date-compatibility-template-drift')
+  fs.writeFileSync(shim, template.replaceAll(bareSpecifier, JSON.stringify(dateSpecifier)), { flag: 'wx' })
   return [bluetooth, shim]
 }
 

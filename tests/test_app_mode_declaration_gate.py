@@ -43,6 +43,9 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     assert "NonNullable<Parameters<typeof getDayOfWeek>[2]>" in compat.read_text(encoding="utf-8")
     guard = (ACTION_ROOT / "declaration-guard.cjs").read_text(encoding="utf-8")
     assert "skipLibCheck: false" in guard
+    assert "path.relative(modules, dateEntry)" in guard
+    assert "resolveDeclaration(dateSpecifier, shim) === dateEntry" in guard
+    assert "strict-dependency-root-dropped" in guard
     assert "files: [...snapshot.map(([file]) => file), ...dependencies]" in guard
     declaration_phase = offline["run"].split("stock_package_declarations() {", 1)[1].split("typecheck_stock() {", 1)[0]
     assert declaration_phase.index("check-reference-outputs.cjs") < declaration_phase.index("-b /output/frontend/tsconfig.packages.json")
