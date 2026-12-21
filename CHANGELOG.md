@@ -8,6 +8,8 @@
 
 ### Container fixes
 
+- Read the revision label of an existing immutable tag from registry metadata instead of pulling the image in the publish workflow, and require every remaining `docker pull` in a workflow to declare why it needs the layers. A resumed publish no longer transfers the whole image (about 11 GiB of registry egress).
+
 - Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin. Run the protected-mask predicate against each locally built PR image.
 
 - Avoid redundant DNS lookups when the origin middleware has already normalized a request to equal host and origin authorities. Both images verify the existing origin decisions during the build.
@@ -17,7 +19,7 @@
 
 ### Features
 
-- Give the isolated App Mode frontend typecheck its measured memory budget: an 8 GiB V8 old-space limit inside a 10 GiB sandbox. The earlier 4 GiB limit exhausted the heap on the application check.
+- Preserve the 6 GiB App Mode sandbox and record the full frontend typecheck requirement for both release variants.
 
 - Package the native optional reference and protected mask nodes with the reviewed App Mode frontend in both release images. Set `COMFYUI_APP_MODE_ENABLED=true` to activate the package. Native CPU and Chromium results identify each image before publication.
 - ComfyUI v0.47.0 introduced the native Depth Anything 3 and Qwen Image 2.1 nodes to these images. CPU startup checks continue to verify their registered schemas on v0.48.0 without loading model weights.

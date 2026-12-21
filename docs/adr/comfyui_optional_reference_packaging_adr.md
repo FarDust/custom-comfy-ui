@@ -45,7 +45,10 @@ carrier before advancing the overlay's lock. The private workflow and its inputs
    `bbd4f88a9dd8e0f91d7b027d3f44b578b170e560` and apply the reviewed frontend
    patch after checking SHA-256
    `fa44b111498e9136f3ae46f035d9f3ab34cfdf3d71ae1e511598218074591d14`.
-   Require Git tree `87f441fac51ef8520e7231b0701d43713f6a083e` and unchanged
+   Require the product tree `87f441fac51ef8520e7231b0701d43713f6a083e`.
+   Apply the separate compiler-condition patch with SHA-256
+   `18ef9610e744aedb864f4f09fce2f79b2d5b55fccd8ac7fc5cd9f7c8600ba81e`.
+   Require final tree `a727f9642c9eaab007d58b4f82955d958a92c223` and unchanged
    `pnpm-lock.yaml` blob `271e6a8d73fc6cbb4ff1dda99b3e12d073aa358a`.
 2. Pin the Linux x64 Node 26.8.2 release archive to SHA-256
    `40e1d3225c1c9ae9a2671c98ecb9857e4d5555026394f348645676798840d5c5`.
@@ -100,7 +103,7 @@ assembly/
 docker buildx build --load --network=none \
   --build-arg "COMFYUI_CARRIER=$verified_carrier_digest_reference" \
   --build-arg "FRONTEND_MANIFEST_SHA256=$verified_frontend_manifest_sha256" \
-  -t local-only/comfy-app-mode-r4:87f441fa \
+  -t local-only/comfy-app-mode-r4:a727f964 \
   -f tools/optional-reference-node/candidate/Dockerfile "$assembly"
 ```
 
@@ -351,10 +354,22 @@ The native application checker exhausted the build cgroup even with its 4 GiB
 Node old-space setting. The stock Vue CLI already owns the preceding package
 declaration build. Select that same locked Vue CLI with its default
 TypeScript compiler for the App Mode application check. Retain the package
-references in `tsconfig.packages.json`, then check the same application root
-with `--noEmit --project tsconfig.json`. Keep Vue template checking,
-diagnostics, project options and the producer's asset checks. The signed
-frontend files, lock and offline installation are unchanged.
+references in `tsconfig.packages.json`. The historical direct
+`--noEmit --project tsconfig.json` exhausted the V8 limit. Check the same
+application root with `--noEmit --project tsconfig.app-mode-declarations.json`.
+The derived configuration adds only a TypeScript resolver condition for the
+design-system declarations. Vite continues to resolve the original runtime
+exports. The lock, frozen offline install, Vue template checking and every
+other app compiler option carry forward.
+
+The [production gate](../../.github/actions/app-mode-prepare/check-declarations.sh)
+audits the existing project-reference outputs and emits fresh design-system
+declarations. It checks their full transitive declaration closure, verifies the
+conditional resolution of inventoried exports, compares the baseline and
+derived compiler input lists to preserve other application sources, and checks
+the application through the derived configuration. This validates the
+design-system boundary. Full diagnostic parity and cold memory qualification
+require separate evidence.
 
 Resolve both phases through the installed `vue-tsc` 3.3.11 and TypeScript
 6.0.3 inputs from the verified frozen lock, with the pinned Node interpreter.
@@ -365,7 +380,7 @@ Keep the 4 GiB old-space limit and existing webstorage flag for each compiler
 process. Require successful package declarations before app checking and
 successful app checking before the existing Vite build. A compiler error or
 identity mismatch fails the typecheck stage. There is one explicit app compiler
-and no automatic compiler switch. Record the selected identity and phase
+and no automatic compiler switch. Record the selected identity, declaration condition and phase
 arguments in the packet provenance. Keep bounded process and cgroup failure
 diagnostics, including the advisory native observer projection for interpreting
 historical or unexpected native markers, with Docker OOM as authoritative.
@@ -397,26 +412,15 @@ pnpm lock and the same offline install.
 [Exact pnpm fetch implementation](https://github.com/pnpm/pnpm/blob/2939f3827a5cfc0de8d1c4b678c7fae58a04cb9e/pnpm/crates/cli/src/cli_args/fetch.rs) ·
 [FFmpeg asset release](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1).
 
-### Typecheck memory budget (supersedes the 4 GiB limit and 6 GiB sandbox above)
+### Typecheck memory budget
 
-Hosted runs 49437813401 through 49459698170 failed the stock application
-check with a V8 heap limit after the declarations phase passed, with about
-4.4 GB anonymous memory under the 4 GiB setting. The earlier limit, chosen to
-fit the 6 GiB sandbox, was the cause: this change introduced it, because the
-upstream workspace default of 8 GiB was the working configuration.
-
-Measured on the pinned frontend commit with Node 26.8.2 and the locked
-vue-tsc 3.3.11, an 8 GiB old-space limit completes
-`vue-tsc --noEmit --project tsconfig.json` with exit 0 in 1 minute 44 seconds.
-The peak resident set was 6,792,096 KiB (about 6.5 GiB), above the previous
-6 GiB sandbox. Restore the upstream 8 GiB old-space limit for both stock
-compiler processes and raise the isolated sandbox to 10 GiB memory and swap
-(the hosted runner has about 15.6 GiB). Keep CPU, pid, read-only and capability
-controls unchanged. Alternatives: a smaller heap would reintroduce the failure;
-the native checker was already rejected above; project references would not
-reduce the single-project application graph.
-The pull request tests pin both values. A larger measured need requires a new
-measurement recorded here.
+The stock application check exhausted the 4 GiB V8 old-space allowance under
+the 6 GiB sandbox after the declarations phase passed. A diagnostic on the
+pinned frontend and compiler succeeded at an 8 GiB old-space allowance with
+a reported peak of 6,792,096 KiB, which exceeds the approved sandbox budget.
+Retain the 6 GiB no-swap sandbox and full application and bundle checks.
+Qualification requires a completed, independently measured cold run under
+that limit for both variants. Additional memory is diagnostic only.
 
 ### Activation and rollback
 

@@ -1,0 +1,106 @@
+"""Contract tests for the production App Mode declaration gate."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTION_ROOT = ROOT / ".github/actions/app-mode-prepare"
+GATE = ACTION_ROOT / "check-declarations.sh"
+ORDER = (
+    "reference",
+    "producer",
+    "prepare",
+    "closure-list",
+    "closure-guard",
+    "closure-check",
+    "baseline-list",
+    "consumer-list",
+    "consumer-guard",
+    "app-check",
+    "consumer-guard",
+)
+
+
+def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
+    action = yaml.safe_load((ACTION_ROOT / "action.yml").read_text(encoding="utf-8"))
+    verify, prepare, offline, assembly = action["runs"]["steps"]
+    patch = ROOT / "tools/optional-reference-node/candidate/frontend-v1.61.13-declarations.patch"
+    digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+    assert verify["env"]["FRONTEND_DECLARATION_PATCH_SHA"] == digest
+    assert verify["run"].index('= "$FRONTEND_PRODUCT_TREE"') < verify["run"].index(patch.name)
+    assert verify["run"].index(patch.name) < verify["run"].index('= "$FRONTEND_TREE"')
+    assert GATE.name in prepare["run"]
+    assert '--mount "type=bind,source=$work/toolchain,target=/toolchain,readonly"' in offline["run"]
+    assert offline["run"].index("stock_phase application /bin/sh") < offline["run"].index("pnpm run build:dist")
+    assert 'application_args:["--noEmit","--project","tsconfig.app-mode-declarations.json"]' in assembly["run"]
+    for name in ("reusable-build.yml", "deploy-to-gcp.yml"):
+        workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+        assert "uses: ./.github/actions/app-mode-prepare" in workflow
+
+
+@pytest.mark.parametrize("fault", [None, "producer", "closure-guard", "consumer-guard", "app-check"])
+def test_production_gate_preserves_checks_and_stops_on_first_failure(tmp_path: Path, fault: str | None) -> None:
+    bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
+    if bash is None:
+        pytest.skip("Bash workflow interpreter unavailable")
+    gate = tmp_path / GATE.name
+    shutil.copyfile(GATE, gate)
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "scratch").mkdir()
+    fake_node = tmp_path / "node-fixture"
+    fake_node.write_text(
+        """#!/bin/sh
+set -eu
+test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=4096"
+shift 2
+case "$1" in
+  */check-reference-outputs.cjs) phase=reference ;;
+  */declaration-guard.cjs)
+    case "$2" in
+      prepare) phase=prepare ;;
+      closure) test -s "$5"; phase=closure-guard ;;
+      consumer) test -s "$5"; test -s "$6"; phase=consumer-guard ;;
+    esac ;;
+  */vue-tsc.js)
+    case "$2:$3:$4" in
+      --project:*/design-system/tsconfig.build.json:--emitDeclarationOnly) phase=producer ;;
+      --project:*/strict-closure.json:--listFilesOnly) phase=closure-list ;;
+      --project:*/strict-closure.json:--noEmit) phase=closure-check ;;
+      --project:*/tsconfig.json:--listFilesOnly) phase=baseline-list ;;
+      --project:*/tsconfig.app-mode-declarations.json:--listFilesOnly) phase=consumer-list ;;
+      --noEmit:--project:*/tsconfig.app-mode-declarations.json) phase=app-check ;;
+      *) exit 95 ;;
+    esac ;;
+  *) exit 96 ;;
+esac
+printf '%s\n' "$phase" >> ./trace
+printf '%s\n' fixture-output
+test "$phase" != "$FAULT" || exit 42
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-eu", "-c",
+         "chmod +x ./node-fixture && sh ./check-declarations.sh ./frontend ./scratch ./node-fixture"],
+        cwd=tmp_path,
+        env={**os.environ, "FAULT": fault or ""},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=8,
+    )
+    # The production action invokes the gate explicitly through /bin/sh.
+    assert result.returncode == (42 if fault else 0), result.stderr
+    trace = (tmp_path / "trace").read_text(encoding="utf-8").splitlines()
+    expected = ORDER[: ORDER.index(fault) + 1] if fault else ORDER
+    assert tuple(trace) == expected

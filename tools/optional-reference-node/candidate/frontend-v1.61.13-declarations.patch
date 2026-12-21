@@ -1,0 +1,140 @@
+diff --git a/packages/design-system/package.json b/packages/design-system/package.json
+index 78f26ae..c1b741e 100644
+--- a/packages/design-system/package.json
++++ b/packages/design-system/package.json
+@@ -25,29 +25,98 @@
+   ],
+   "type": "module",
+   "exports": {
+-    "./*": "./src/components/*.vue",
+-    "./*.vue": "./src/components/*.vue",
+-    "./lib/badge/badge.variants": "./src/components/badge/badge.variants.ts",
+-    "./lib/color-picker/types": "./src/components/color-picker/types.ts",
+-    "./lib/composables/useAttrsClass": "./src/components/composables/useAttrsClass.ts",
+-    "./lib/composables/usePopoverSizing": "./src/components/composables/usePopoverSizing.ts",
+-    "./lib/dialog/dialog.variants": "./src/components/dialog/dialog.variants.ts",
+-    "./lib/dialog/types": "./src/components/dialog/types.ts",
+-    "./lib/input-group/inputGroup.variants": "./src/components/input-group/inputGroup.variants.ts",
+-    "./lib/menu/menuAnchor": "./src/components/menu/menuAnchor.ts",
+-    "./lib/menu/menuStyles": "./src/components/menu/menuStyles.ts",
+-    "./lib/menu/usePointMenu": "./src/components/menu/usePointMenu.ts",
+-    "./lib/menu/types": "./src/components/menu/types.ts",
+-    "./lib/message/message.variants": "./src/components/message/message.variants.ts",
+-    "./lib/multi-select/types": "./src/components/multi-select/types.ts",
+-    "./lib/navigation/types": "./src/components/navigation/types.ts",
+-    "./lib/popover/usePopoverViewportDismiss": "./src/components/popover/usePopoverViewportDismiss.ts",
+-    "./lib/select/types": "./src/components/select/types.ts",
+-    "./lib/select/useSelectSearch": "./src/components/select/useSelectSearch.ts",
+-    "./lib/single-select/types": "./src/components/single-select/types.ts",
+-    "./lib/table/tableUtils": "./src/components/table/tableUtils.ts",
+-    "./lib/tooltip/tooltipConfig": "./src/components/tooltip/tooltipConfig.ts",
+-    "./lib/tree/treeStyles": "./src/components/tree/treeStyles.ts",
++    "./*": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/*.vue.d.ts",
++      "default": "./src/components/*.vue"
++    },
++    "./*.vue": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/*.vue.d.ts",
++      "default": "./src/components/*.vue"
++    },
++    "./lib/badge/badge.variants": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/badge/badge.variants.d.ts",
++      "default": "./src/components/badge/badge.variants.ts"
++    },
++    "./lib/color-picker/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/color-picker/types.d.ts",
++      "default": "./src/components/color-picker/types.ts"
++    },
++    "./lib/composables/useAttrsClass": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/composables/useAttrsClass.d.ts",
++      "default": "./src/components/composables/useAttrsClass.ts"
++    },
++    "./lib/composables/usePopoverSizing": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/composables/usePopoverSizing.d.ts",
++      "default": "./src/components/composables/usePopoverSizing.ts"
++    },
++    "./lib/dialog/dialog.variants": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/dialog/dialog.variants.d.ts",
++      "default": "./src/components/dialog/dialog.variants.ts"
++    },
++    "./lib/dialog/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/dialog/types.d.ts",
++      "default": "./src/components/dialog/types.ts"
++    },
++    "./lib/input-group/inputGroup.variants": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/input-group/inputGroup.variants.d.ts",
++      "default": "./src/components/input-group/inputGroup.variants.ts"
++    },
++    "./lib/menu/menuAnchor": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/menu/menuAnchor.d.ts",
++      "default": "./src/components/menu/menuAnchor.ts"
++    },
++    "./lib/menu/menuStyles": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/menu/menuStyles.d.ts",
++      "default": "./src/components/menu/menuStyles.ts"
++    },
++    "./lib/menu/usePointMenu": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/menu/usePointMenu.d.ts",
++      "default": "./src/components/menu/usePointMenu.ts"
++    },
++    "./lib/menu/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/menu/types.d.ts",
++      "default": "./src/components/menu/types.ts"
++    },
++    "./lib/message/message.variants": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/message/message.variants.d.ts",
++      "default": "./src/components/message/message.variants.ts"
++    },
++    "./lib/multi-select/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/multi-select/types.d.ts",
++      "default": "./src/components/multi-select/types.ts"
++    },
++    "./lib/navigation/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/navigation/types.d.ts",
++      "default": "./src/components/navigation/types.ts"
++    },
++    "./lib/popover/usePopoverViewportDismiss": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/popover/usePopoverViewportDismiss.d.ts",
++      "default": "./src/components/popover/usePopoverViewportDismiss.ts"
++    },
++    "./lib/select/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/select/types.d.ts",
++      "default": "./src/components/select/types.ts"
++    },
++    "./lib/select/useSelectSearch": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/select/useSelectSearch.d.ts",
++      "default": "./src/components/select/useSelectSearch.ts"
++    },
++    "./lib/single-select/types": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/single-select/types.d.ts",
++      "default": "./src/components/single-select/types.ts"
++    },
++    "./lib/table/tableUtils": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/table/tableUtils.d.ts",
++      "default": "./src/components/table/tableUtils.ts"
++    },
++    "./lib/tooltip/tooltipConfig": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/tooltip/tooltipConfig.d.ts",
++      "default": "./src/components/tooltip/tooltipConfig.ts"
++    },
++    "./lib/tree/treeStyles": {
++      "comfy-app-mode-declarations": "./dist-app-mode-types/components/tree/treeStyles.d.ts",
++      "default": "./src/components/tree/treeStyles.ts"
++    },
+     "./components.css": "./dist/components.css",
+     "./css/*": "./src/css/*",
+     "./icons/*": "./src/icons/*",
+diff --git a/tsconfig.app-mode-declarations.json b/tsconfig.app-mode-declarations.json
+new file mode 100644
+index 0000000..e8ab69c
+--- /dev/null
++++ b/tsconfig.app-mode-declarations.json
+@@ -0,0 +1,8 @@
++{
++  "extends": "./tsconfig.json",
++  "compilerOptions": {
++    "customConditions": [
++      "comfy-app-mode-declarations"
++    ]
++  }
++}
