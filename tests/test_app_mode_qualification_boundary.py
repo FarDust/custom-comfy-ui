@@ -577,7 +577,7 @@ def test_typecheck_attribution_reports_only_validated_advisory_fields(
         + 'fixture=owned; report_typecheck_attribution "$1"'
     )
     result = subprocess.run(
-        [bash, "--noprofile", "--norc", "-euo", "pipefail", "-c", program, "attribution", sample],
+        [bash, "--noprofile", "--norc", "-euo", "pipefail", "-s", "--", sample], input=program,
         env={**os.environ, "GUEST_STDERR": stderr, "GUEST_STDOUT": stdout, "LOGS_STATUS": str(logs_status)},
         capture_output=True, check=True, encoding="utf-8", timeout=8,
     )
@@ -672,7 +672,8 @@ def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss
     if mode in {"explicit-app", "foreign-app"}:
         root = "/output/frontend" if mode == "explicit-app" else "/foreign"
         rows.append(f"25 19 145000 {explicit} {root}/node_modules/vue-tsc/bin/vue-tsc.js "
-                    "--noEmit --project /output/frontend/tsconfig.json")
+                    "--noEmit --project /output/frontend/tsconfig.app-mode-declarations.json "
+                    "--tsBuildInfoFile /output/app-mode-types.y0M15UzM/application.tsbuildinfo --pretty false")
     snapshot = "\n".join(rows)
     program = (
         function
