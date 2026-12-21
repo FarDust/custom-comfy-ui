@@ -339,6 +339,10 @@ runs:
               } else bad_declaration_failure = 1;
               next;
             }
+            stock_active == 2 && begins == 1 && !ends &&
+              /^\{"status":"failed","code":"(reference-(audit-mode-invalid|cold-proof-failed|output-(not-explicit|outside-packages|already-exists|parent-not-physical|not-physical)|compiler-pin-drift|config-(read-failed|invalid|outside-packages)|declaration-contract-drift)|direct-reference-count-drift|transitive-reference-bound)"\}$/ {
+                split($0, details, "\""); reference_code = details[8]; reference_code_count++; next;
+            }
             begins != 1 || ends { next }
             $0 == "▎ TNB ACTIVE — `typescript` is the tsgo-backed fork" { native++; next }
             /^NCC_FRONTEND_V8_OBSERVER/ {
@@ -407,6 +411,10 @@ runs:
               if (begins == 1 && ends <= 1 && !torn && !bad_stock && stock_failed &&
                   declaration_failure_count == 1 && !bad_declaration_failure)
                 printf "Advisory frontend declarations: failed_step=%s\n", declaration_failure;
+              if (begins == 1 && ends <= 1 && !torn && !bad_stock && stock_failed == 2 &&
+                  declaration_failure == "reference-audit" && declaration_failure_count == 1 &&
+                  !bad_declaration_failure && reference_code_count == 1)
+                printf "Advisory frontend references: failure_code=%s\n", reference_code;
             }'
         }
         report_typecheck_attribution() {
@@ -804,9 +812,9 @@ runs:
             exit "$stock_status"
           )
           stock_package_declarations() {
-            # The cold output audit must run before the compiler creates those outputs.
+            # The frozen install's prepare lifecycle can create the stock reference outputs.
             /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
-              /toolchain/app-mode-typecheck/check-reference-outputs.cjs /output/frontend || {
+              /toolchain/app-mode-typecheck/check-reference-outputs.cjs /output/frontend --allow-package-generated || {
                 reference_status=$?
                 (printf "%s\n" "NCC_FRONTEND_DECLARATION_FAILURE reference-audit" >&2) || :
                 return "$reference_status"

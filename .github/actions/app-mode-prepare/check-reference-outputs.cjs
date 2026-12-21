@@ -7,7 +7,7 @@ function expect(ok, code) {
   if (!ok) throw new Error(code)
 }
 
-function absentOwned(workspace, name) {
+function inspectOwned(workspace, name, type, allowGenerated) {
   expect(typeof name === 'string' && path.isAbsolute(name), 'reference-output-not-explicit')
   name = path.normalize(name)
   const relative = path.relative(workspace, name)
@@ -16,14 +16,25 @@ function absentOwned(workspace, name) {
   for (const segment of relative.split(path.sep)) {
     cursor = path.join(cursor, segment)
     const info = fs.lstatSync(cursor, { throwIfNoEntry: false })
-    if (!info) return
-    expect(cursor !== name, 'reference-output-already-exists')
-    expect(info.isDirectory() && !info.isSymbolicLink(), 'reference-output-parent-not-physical')
+    if (!info) return false
+    if (cursor !== name) {
+      expect(info.isDirectory() && !info.isSymbolicLink(), 'reference-output-parent-not-physical')
+      continue
+    }
+    expect(allowGenerated, 'reference-output-already-exists')
+    const expectedType = type === 'directory' ? info.isDirectory() : info.isFile()
+    expect(expectedType && !info.isSymbolicLink(), 'reference-output-not-physical')
+    return true
   }
+  throw new Error('reference-output-outside-packages')
 }
 
 try {
   const root = fs.realpathSync(process.argv[2])
+  const mode = process.argv[3]
+  expect(process.argv.length <= 4 && (mode === undefined || mode === '--allow-package-generated'),
+    'reference-audit-mode-invalid')
+  const allowGenerated = mode === '--allow-package-generated'
   const expected = 21
   const fromVue = createRequire(fs.realpathSync(path.join(root, 'node_modules/vue-tsc/bin/vue-tsc.js')))
   const compiler = fromVue('typescript')
@@ -58,9 +69,12 @@ try {
     metadata.add(compiler.getTsBuildInfoEmitOutputFilePath({ ...options, incremental: true }))
     if (parsed.projectReferences) work.push(...parsed.projectReferences)
   }
-  for (const file of [...outputs, ...metadata]) absentOwned(root, file)
+  // The root package's prepare lifecycle may already have produced these exact physical paths.
+  const packageOutputDirectories = [...outputs].filter(file => inspectOwned(root, file, 'directory', allowGenerated)).length
+  const packageBuildInfoPaths = [...metadata].filter(file => inspectOwned(root, file, 'file', allowGenerated)).length
   process.stdout.write(JSON.stringify({ directReferences: expected, totalReferences: seen.size,
-    absentOutputDirectories: outputs.size, absentBuildInfoPaths: metadata.size }) + '\n')
+    absentOutputDirectories: outputs.size - packageOutputDirectories, absentBuildInfoPaths: metadata.size - packageBuildInfoPaths,
+    packageOutputDirectories, packageBuildInfoPaths }) + '\n')
 } catch (error) {
   const code = /^[a-z-]+$/.test(error.message) ? error.message : 'reference-cold-proof-failed'
   process.stderr.write(JSON.stringify({ status: 'failed', code }) + '\n')

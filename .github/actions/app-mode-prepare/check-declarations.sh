@@ -32,9 +32,15 @@ members() {
   vue --project "$1" --listFilesOnly --tsBuildInfoFile "$scratch/$2.tsbuildinfo" > "$scratch/$2.txt"
 }
 
+produce_declarations() {
+  output="$design/dist-app-mode-types"
+  [ ! -e "$output" ] && [ ! -L "$output" ] &&
+    vue --project "$design/tsconfig.build.json" --emitDeclarationOnly --noEmitOnError \
+      --outDir "$output" --tsBuildInfoFile "$scratch/producer.tsbuildinfo"
+}
+
 # Validate the upstream declarations before checking the full Vue application.
-stage producer vue --project "$design/tsconfig.build.json" --emitDeclarationOnly --noEmitOnError \
-  --outDir "$design/dist-app-mode-types" --tsBuildInfoFile "$scratch/producer.tsbuildinfo"
+stage producer produce_declarations
 stage guard-prepare guard prepare "$tools/design-system-export-inventory.json"
 closure="$scratch/strict-closure.json"
 stage closure-members members "$closure" closure

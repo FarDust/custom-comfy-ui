@@ -363,8 +363,11 @@ exports. The lock, frozen offline install, Vue template checking and every
 other app compiler option carry forward.
 
 The [production gate](../../.github/actions/app-mode-prepare/check-declarations.sh)
-audits the existing project-reference outputs and emits fresh design-system
-declarations. It checks their full transitive declaration closure, verifies the
+verifies the signed project-reference output paths and emits fresh design-system
+declarations. The frozen install runs the upstream root prepare lifecycle, which
+may populate the original workspace declaration directories and caches.
+Accept those existing paths only with their expected physical node types.
+Require the separate condition-specific design-system output to be absent. It checks their full transitive declaration closure, verifies the
 conditional resolution of inventoried exports, compares the baseline and
 derived compiler input lists to preserve other application sources, and checks
 the application through the derived configuration. This validates the

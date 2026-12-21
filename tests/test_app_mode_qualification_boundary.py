@@ -727,7 +727,7 @@ def test_frontend_build_keeps_ordered_typecheck_and_bundle(
         'test "$# $3" = "3 /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js" || return 90; '
         'test "$FIXTURE_FAIL" != compiler-identity; return "$?"; fi; '
         'test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=4096" || return 92; '
-        'if test "$3 $4" = "/toolchain/app-mode-typecheck/check-reference-outputs.cjs /output/frontend"; '
+        'if test "$3 $4 $5" = "/toolchain/app-mode-typecheck/check-reference-outputs.cjs /output/frontend --allow-package-generated"; '
         'then : > "$FIXTURE_CONFIG_LOG.reference-audited"; return 0; fi; '
         'test "$3" = /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js && '
         'test -f "$FIXTURE_CONFIG_LOG.reference-audited" || return 92; '

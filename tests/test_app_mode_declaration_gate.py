@@ -40,6 +40,7 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     assert GATE.name in prepare["run"]
     declaration_phase = offline["run"].split("stock_package_declarations() {", 1)[1].split("typecheck_stock() {", 1)[0]
     assert declaration_phase.index("check-reference-outputs.cjs") < declaration_phase.index("-b /output/frontend/tsconfig.packages.json")
+    assert "/output/frontend --allow-package-generated" in declaration_phase
     assert "stock_phase declarations stock_package_declarations" in offline["run"]
     assert "check-reference-outputs.cjs" not in GATE.read_text(encoding="utf-8")
     assert '--mount "type=bind,source=$work/toolchain,target=/toolchain,readonly"' in offline["run"]
@@ -50,7 +51,7 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
         assert "uses: ./.github/actions/app-mode-prepare" in workflow
 
 
-@pytest.mark.parametrize("fault", [None, "producer", "closure-guard", "consumer-guard", "app-check"])
+@pytest.mark.parametrize("fault", [None, "stale-producer", "producer", "closure-guard", "consumer-guard", "app-check"])
 def test_production_gate_preserves_checks_and_stops_on_first_failure(tmp_path: Path, fault: str | None) -> None:
     bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
     if bash is None:
@@ -58,6 +59,8 @@ def test_production_gate_preserves_checks_and_stops_on_first_failure(tmp_path: P
     gate = tmp_path / GATE.name
     shutil.copyfile(GATE, gate)
     (tmp_path / "frontend").mkdir()
+    if fault == "stale-producer":
+        (tmp_path / "frontend/packages/design-system/dist-app-mode-types").mkdir(parents=True)
     (tmp_path / "scratch").mkdir()
     fake_node = tmp_path / "node-fixture"
     fake_node.write_text(
@@ -102,6 +105,11 @@ test "$phase" != "$FAULT" || exit 42
         timeout=8,
     )
     # The production action invokes the gate explicitly through /bin/sh.
+    if fault == "stale-producer":
+        assert result.returncode == 1
+        assert result.stderr.splitlines() == ["NCC_FRONTEND_DECLARATION_FAILURE producer"]
+        assert not (tmp_path / "trace").exists()
+        return
     assert result.returncode == (42 if fault else 0), result.stderr
     trace = (tmp_path / "trace").read_text(encoding="utf-8").splitlines()
     expected = ORDER[: ORDER.index(fault) + 1] if fault else ORDER
@@ -111,14 +119,15 @@ test "$phase" != "$FAULT" || exit 42
     assert result.stderr.splitlines() == ([f"NCC_FRONTEND_DECLARATION_FAILURE {marker[fault]}"] if fault else [])
 
 
-@pytest.mark.parametrize(("stage", "sample", "visible"), [
-    ("declarations", "reference-audit", True),
-    ("application", "application-check", True),
-    ("application", "reference-audit", False),
-    ("application", "guard-consumer injected-text", False),
+@pytest.mark.parametrize(("stage", "sample", "visible", "reference_code", "show_code"), [
+    ("declarations", "reference-audit", True, "reference-output-not-physical", True),
+    ("declarations", "reference-audit", True, "unexpected-raw-code", False),
+    ("application", "application-check", True, "reference-output-not-physical", False),
+    ("application", "reference-audit", False, "reference-output-not-physical", False),
+    ("application", "guard-consumer injected-text", False, "unexpected-raw-code", False),
 ])
 def test_declaration_failure_projects_only_a_scoped_fixed_marker(
-    tmp_path: Path, stage: str, sample: str, visible: bool,
+    tmp_path: Path, stage: str, sample: str, visible: bool, reference_code: str, show_code: bool,
 ) -> None:
     bash = os.environ.get("COMFYUI_TEST_BASH") or (shutil.which("bash") if os.name == "posix" else None)
     if bash is None:
@@ -130,7 +139,8 @@ def test_declaration_failure_projects_only_a_scoped_fixed_marker(
              "NCC_FRONTEND_STOCK_PHASE declarations started"]
     if stage == "application":
         lines += ["NCC_FRONTEND_STOCK_PHASE declarations completed", "NCC_FRONTEND_STOCK_PHASE application started"]
-    lines += [f"NCC_FRONTEND_DECLARATION_FAILURE {sample}",
+    lines += ['{"status":"failed","code":"' + reference_code + '"}',
+              f"NCC_FRONTEND_DECLARATION_FAILURE {sample}",
               f"NCC_FRONTEND_STOCK_PHASE {stage} failed", "NCC_FRONTEND_TYPECHECK_END"]
     (tmp_path / "messages.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     (tmp_path / "fixture.sh").write_text(
@@ -146,3 +156,5 @@ def test_declaration_failure_projects_only_a_scoped_fixed_marker(
     )
     diagnostics = [line for line in result.stdout.splitlines() if line.startswith("Advisory frontend declarations:")]
     assert diagnostics == ([f"Advisory frontend declarations: failed_step={sample}"] if visible else [])
+    reference_diagnostics = [line for line in result.stdout.splitlines() if line.startswith("Advisory frontend references:")]
+    assert reference_diagnostics == ([f"Advisory frontend references: failure_code={reference_code}"] if show_code else [])
