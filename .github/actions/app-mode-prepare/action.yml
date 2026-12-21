@@ -812,7 +812,7 @@ runs:
             exit "$stock_status"
           )
           stock_package_declarations() {
-            # The frozen install's prepare lifecycle can create the stock reference outputs.
+            # The prepare lifecycle can create stock reference outputs during the frozen install.
             /toolchain/node/bin/node --no-experimental-webstorage --max-old-space-size=4096 \
               /toolchain/app-mode-typecheck/check-reference-outputs.cjs /output/frontend --allow-package-generated || {
                 reference_status=$?
