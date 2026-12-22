@@ -181,3 +181,13 @@ def test_every_image_labels_the_final_patched_frontend_tree() -> None:
         dockerfile = (ROOT / name).read_text(encoding="utf-8")
         assert f'io.fardust.comfyui.frontend-tree="{final_tree}"' in dockerfile, name
         assert product_tree not in dockerfile, name
+
+
+def test_native_cpu_fixture_names_its_user_for_the_mapped_uid() -> None:
+    # The fixture runs as the runner's UID, which the image has no passwd entry for.
+    action = yaml.safe_load((ROOT / ".github/actions/app-mode-qualify/action.yml").read_text(encoding="utf-8"))
+    native = next(step["run"] for step in action["runs"]["steps"] if step["name"].startswith("Verify genuine Core CPU"))
+    assert "--env USER=comfy --env LOGNAME=comfy" in native
+    # A comment line inside the backslash-continued command would end it early.
+    command = native[native.index("docker create --pull=never"):native.index("--whitelist-custom-nodes")]
+    assert not [line for line in command.splitlines() if line.lstrip().startswith("#")]

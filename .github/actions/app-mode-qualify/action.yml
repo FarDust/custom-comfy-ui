@@ -65,10 +65,12 @@ runs:
         gid="$(id -g)"
         [[ "$uid" != 0 ]]
         docker image inspect "$image" | jq -e '(.[0].Config.Volumes // {}) == {}' >/dev/null
+        # The mapped UID has no passwd entry; PyTorch's cache directory calls getpass.getuser(),
+        # which reads USER and LOGNAME before it falls back to the passwd database.
         fixture="$(docker create --pull=never --network=none --read-only --cgroupns private --no-healthcheck \
           --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
           --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
-          --env HOME=/tmp --env XDG_CACHE_HOME=/tmp \
+          --env HOME=/tmp --env XDG_CACHE_HOME=/tmp --env USER=comfy --env LOGNAME=comfy \
           --label "io.fardust.comfyui.qa=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
           --cpus 2 --memory 4g --memory-swap 4g --pids-limit 256 \
           "${app_environment[@]}" --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void \
@@ -130,6 +132,9 @@ runs:
           fi
           if [[ "$(docker inspect --format '{{.State.Running}}' "$fixture")" != true ]]; then
             echo 'CPU service exited before loopback readiness' >&2
+            # Bounded exit evidence; the local log driver already caps the log at 2 MiB.
+            docker inspect --format 'cpu-exit code={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$fixture" >&2 || :
+            docker logs --tail 80 "$fixture" 2>&1 | cut -c1-300 >&2 || :
             exit 1
           fi
           sleep 1
