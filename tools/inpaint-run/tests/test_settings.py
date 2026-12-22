@@ -15,7 +15,9 @@ def test_defaults_are_inside_the_bounds():
     assert policy.min_volume_free_bytes == 6 * GIB
 
 
-@pytest.mark.parametrize("field", ["admission_min_free_virtual_gib", "admission_min_volume_free_gib"])
+@pytest.mark.parametrize(
+    "field", ["admission_min_free_virtual_gib", "admission_min_volume_free_gib"]
+)
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), 0.001, 0, -1])
 def test_non_finite_or_gate_disabling_values_are_rejected(field, value):
     with pytest.raises(ValidationError, match=field):

@@ -12,6 +12,7 @@ from inpaint_run.domain.errors import (
     ServerError,
 )
 
+
 @pytest.fixture
 def submit(ok_probe, policy):
     """Run a job on an admitting host unless the test passes another probe."""
@@ -32,9 +33,7 @@ def submit(ok_probe, policy):
     return go
 
 
-def test_run_success_writes_result(
-    submit, graph, make_object_info, make_request, FakeClient, done
-):
+def test_run_success_writes_result(submit, graph, make_object_info, make_request, FakeClient, done):
     client = FakeClient(make_object_info(), [None, done(workflow.save_node_id(graph))])
     result = submit(client, graph, make_request(seed=3))
     assert result.output.read_bytes() == b"PNGDATA"
@@ -47,9 +46,7 @@ def test_run_success_writes_result(
     assert client.downloads == [("r.png", "s", "output")]
 
 
-def test_run_reports_random_seed(
-    submit, graph, make_object_info, make_request, FakeClient, done
-):
+def test_run_reports_random_seed(submit, graph, make_object_info, make_request, FakeClient, done):
     client = FakeClient(make_object_info(), [done(workflow.save_node_id(graph))])
     result = submit(client, graph, make_request())
     sampler = client.submitted[workflow.find_node(client.submitted, "Sampler")]["inputs"]

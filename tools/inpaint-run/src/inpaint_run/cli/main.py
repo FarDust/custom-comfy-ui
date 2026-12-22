@@ -9,7 +9,7 @@ from rich.console import Console
 
 from inpaint_run.adapters.host_probe import WindowsHostProbe
 from inpaint_run.adapters.http_client import HttpComfyClient
-from inpaint_run.adapters.settings import Settings
+from inpaint_run.adapters.settings import AdmissionSettings, Settings
 from inpaint_run.application.run import RunRequest, run
 from inpaint_run.domain import admission, preflight, workflow
 from inpaint_run.domain.errors import AdmissionRefusedError, InpaintError
@@ -24,6 +24,15 @@ def _settings() -> Settings:
         return Settings()
     except ValidationError as exc:
         err.print(f"[red]configuration error[/red]: {exc}\nSet INPAINT_COMFYUI_URL.")
+        raise typer.Exit(2) from exc
+
+
+def _admission_settings() -> AdmissionSettings:
+    """Admission thresholds only: the read-only `admit` command needs no ComfyUI URL."""
+    try:
+        return AdmissionSettings()
+    except ValidationError as exc:
+        err.print(f"[red]configuration error[/red]: {exc}")
         raise typer.Exit(2) from exc
 
 
@@ -83,7 +92,8 @@ def check_cmd() -> None:
 def admit_cmd() -> None:
     """Read-only: print the live host reading and exit 3 when admission would be refused."""
     try:
-        reading = admission.admit(WindowsHostProbe(), _settings().admission_policy())
+        policy = _admission_settings().admission_policy()
+        reading = admission.admit(WindowsHostProbe(), policy)
     except AdmissionRefusedError as exc:
         err.print(f"[yellow]refused[/yellow]: {exc}")
         raise typer.Exit(EXIT_REFUSED) from exc

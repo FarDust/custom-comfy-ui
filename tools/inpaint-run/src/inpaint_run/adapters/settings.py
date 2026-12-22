@@ -15,16 +15,11 @@ MIN_VIRTUAL_GIB, MAX_VIRTUAL_GIB = 8.0, 64.0
 MIN_VOLUME_GIB, MAX_VOLUME_GIB = 4.0, 256.0
 
 
-class Settings(BaseSettings):
-    """Environment-driven configuration (INPAINT_*). The URL is required: no default host."""
+class AdmissionSettings(BaseSettings):
+    """Host admission thresholds (INPAINT_ADMISSION_*); needs no ComfyUI URL."""
 
     model_config = SettingsConfigDict(env_prefix="INPAINT_", env_file=".env", extra="ignore")
 
-    comfyui_url: HttpUrl
-    workflow_path: Path = DEFAULT_WORKFLOW
-    timeout_s: float = Field(default=900.0, gt=0)
-    poll_interval_s: float = Field(default=2.0, gt=0)
-    http_timeout_s: float = Field(default=30.0, gt=0)
     # Admission thresholds, reviewed 2027-01-19 (docs/adr/comfyui_commit_admission_adr.md).
     admission_volume: str = Field(default="I:", pattern=r"^[A-Za-z]:$")
     # Bounds keep the gate effective and the value finite; as decided in the ADR above.
@@ -41,3 +36,13 @@ class Settings(BaseSettings):
             min_free_virtual_bytes=int(self.admission_min_free_virtual_gib * GIB),
             min_volume_free_bytes=int(self.admission_min_volume_free_gib * GIB),
         )
+
+
+class Settings(AdmissionSettings):
+    """Environment-driven configuration (INPAINT_*). The URL is required: no default host."""
+
+    comfyui_url: HttpUrl
+    workflow_path: Path = DEFAULT_WORKFLOW
+    timeout_s: float = Field(default=900.0, gt=0)
+    poll_interval_s: float = Field(default=2.0, gt=0)
+    http_timeout_s: float = Field(default=30.0, gt=0)

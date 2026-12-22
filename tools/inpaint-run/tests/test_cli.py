@@ -155,6 +155,14 @@ def test_cli_admit_ok_prints_reading(monkeypatch, tmp_path, FakeProbe, reading):
     assert result.exit_code == 0 and "admitted at 2026-12-22T12:00:05Z" in result.stdout
 
 
+def test_cli_admit_needs_no_comfyui_url(monkeypatch, tmp_path, FakeProbe, reading):
+    monkeypatch.delenv("INPAINT_COMFYUI_URL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _probe(monkeypatch, FakeProbe(reading()))
+    result = CliRunner().invoke(main.app, ["admit"])
+    assert result.exit_code == 0 and "admitted at" in result.stdout
+
+
 def test_cli_admit_unreadable_source_exits_1(monkeypatch, tmp_path, FakeProbe):
     from inpaint_run.domain.errors import AdmissionSourceError
 
