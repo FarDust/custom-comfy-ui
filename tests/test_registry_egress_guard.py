@@ -187,6 +187,10 @@ def test_a_mutated_workflow_file_fails_the_declaration_check(tmp_path: Path) -> 
 # Each entry names the reason; a pull whose result is only inspected is not allowed.
 PULL_ALLOWLIST = {
     ("app-mode-r4-candidate.yml", "Assemble the local-only image from the signed carrier"): "builds the candidate FROM the carrier",
+    ("app-mode-docker-probe/action.yml", "Qualify Docker startup with the exact pinned toolchain"):
+        "runs the pinned toolchain to verify the builder can start the preparation container",
+    ("app-mode-prepare/action.yml", "Prepare the approved public runner and toolchain"):
+        "runs the pinned toolchain and builds the release candidate FROM the stock carrier",
 }
 # Scripts that pull inside Python (a workflow step only calls them), with the reason.
 SCRIPT_PULL_ALLOWLIST = {
@@ -195,22 +199,30 @@ SCRIPT_PULL_ALLOWLIST = {
 CI_FILES = sorted([*WORKFLOWS.glob("*.yml"), *(REPO_ROOT / ".github" / "actions").glob("*/action.yml")])
 
 
-def test_reusable_publish_reads_the_label_without_pulling_layers() -> None:
-    steps = {step["name"]: step for step in ci_steps(WORKFLOWS / "reusable-build.yml") if "name" in step}
-    push = steps["Push smoke-verified immutable image or resume verified commit digest"]
-    assert step_pulls(push) == []
-    assert 'scripts/image_revision.py "${BASE_NAME}@${existing_digest}"' in push["run"]
-    names = list(steps)
-    assert names.index("Verify candidate image runtime and CPU HTTP startup before push") < names.index(
-        "Push smoke-verified immutable image or resume verified commit digest"
-    ), "uv is installed before the push step that runs the metadata reader"
+def ci_file_key(path: Path) -> str:
+    if path.name == "action.yml":
+        return f"{path.parent.name}/{path.name}"
+    return path.name
+
+
+def test_reusable_publish_resumes_only_the_verified_manifest_without_pulling_layers() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "reusable-build.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["publish"]["steps"]
+    assert all(step_pulls(step) == [] for step in steps)
+    assert all(not step.get("uses", "").startswith("actions/checkout@") for step in steps)
+    run = next(step["run"] for step in steps if step["name"] == "Publish the already qualified OCI manifest and delta")
+    assert "expected=\"$(jq -er '.manifest_digest' \"$verified\")\"" in run
+    assert "oras manifest fetch --output" in run
+    assert "oras blob fetch --descriptor" in run
+    assert run.index('elif [[ "$existing" != "$expected" ]]') < run.index("oras blob push")
+    assert 'oras manifest fetch --descriptor "$BASE_NAME:$tag"' in run
 
 
 @pytest.mark.parametrize("path", CI_FILES, ids=lambda p: f"{p.parent.name}/{p.name}")
 def test_workflow_pulls_are_declared_with_the_reason_the_layers_are_needed(path: Path) -> None:
     for step in ci_steps(path):
         if step_pulls(step):
-            key = (path.name, step.get("name", "<unnamed>"))
+            key = (ci_file_key(path), step.get("name", "<unnamed>"))
             assert key in PULL_ALLOWLIST, (
                 f"{path.name}: step {key[1]!r} pulls an image ({step_pulls(step)}); read metadata with "
                 "scripts/image_revision.py or declare why the layers are needed in PULL_ALLOWLIST"
@@ -218,7 +230,7 @@ def test_workflow_pulls_are_declared_with_the_reason_the_layers_are_needed(path:
 
 
 def test_every_allowlisted_pull_still_exists() -> None:
-    present = {(p.name, s.get("name", "<unnamed>")) for p in CI_FILES for s in ci_steps(p) if step_pulls(s)}
+    present = {(ci_file_key(p), s.get("name", "<unnamed>")) for p in CI_FILES for s in ci_steps(p) if step_pulls(s)}
     assert set(PULL_ALLOWLIST) <= present, f"stale allowlist entries: {set(PULL_ALLOWLIST) - present}"
 
 

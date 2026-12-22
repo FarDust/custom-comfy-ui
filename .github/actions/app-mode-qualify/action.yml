@@ -1,0 +1,278 @@
+name: Qualify the exact ComfyUI image with native CPU and Chromium
+description: Check the isolated App Mode startup and real browser against one local OCI config
+inputs:
+  image:
+    description: Local reference of the exact candidate image
+    required: true
+  frontend_manifest:
+    description: Expected SHA-256 of the frontend manifest
+    required: true
+  activation:
+    description: packaged for canonical opt-in or legacy for the historical carrier
+    required: true
+outputs:
+  image_id:
+    description: OCI config digest of the actual CPU and Chromium witness
+    value: ${{ steps.certificate.outputs.image_id }}
+runs:
+  using: composite
+  steps:
+    - name: Pin the local image ID and verify the frontend labels
+      id: identity
+      shell: bash
+      env:
+        LOCAL_IMAGE: ${{ inputs.image }}
+        EXPECTED_MANIFEST: ${{ inputs.frontend_manifest }}
+        APP_ACTIVATION: ${{ inputs.activation }}
+      run: |
+        set -euo pipefail
+        [[ "$APP_ACTIVATION" == packaged || "$APP_ACTIVATION" == legacy ]]
+        [[ "$EXPECTED_MANIFEST" =~ ^[0-9a-f]{64}$ ]]
+        work="$APP_QA_WORK"
+        test -d "$work" && test ! -L "$work"
+        mkdir -p -m 700 "$work/docker"
+        export DOCKER_CONFIG="$work/docker"
+        image="$(docker image inspect "$LOCAL_IMAGE" |
+          jq -er --arg tree "$FRONTEND_TREE" --arg manifest "$EXPECTED_MANIFEST" \
+            'select(length == 1) | .[0] |
+             select(.Config.Labels["io.fardust.comfyui.frontend-tree"] == $tree and
+                    .Config.Labels["io.fardust.comfyui.frontend-manifest-sha256"] == $manifest) | .Id')"
+        [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+        printf '%s\n' "$image" > "$work/image-id"
+    - name: Verify genuine Core CPU schemas and native queue
+      id: native-cpu
+      shell: bash
+      env:
+        APP_ACTIVATION: ${{ inputs.activation }}
+      run: |
+        set -euo pipefail
+        work="$APP_QA_WORK"
+        export DOCKER_CONFIG="$work/docker"
+        image="$(cat "$work/image-id")"
+        [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+        app_environment=()
+        if [[ "$APP_ACTIVATION" == packaged ]]; then
+          app_environment=(--env COMFYUI_APP_MODE_ENABLED=true)
+        fi
+        # Manager enumerates the carrier's configured custom-node search directory.
+        data="$work/fixture-data"
+        harness="$work/native-harness"
+        mkdir -m 700 "$data" "$harness"
+        mkdir -p "$data/config/comfy/custom_nodes"
+        cp tests/test_app_mode_candidate_native.py "$harness/app-mode-native.py"
+        cp scripts/verify_protected_mask_queue.py "$harness/protected-mask-native.py"
+        uid="$(id -u)"
+        gid="$(id -g)"
+        [[ "$uid" != 0 ]]
+        docker image inspect "$image" | jq -e '(.[0].Config.Volumes // {}) == {}' >/dev/null
+        # The mapped UID has no passwd entry; PyTorch's cache directory calls getpass.getuser(),
+        # which reads USER and LOGNAME before it falls back to the passwd database.
+        fixture="$(docker create --pull=never --network=none --read-only --cgroupns private --no-healthcheck \
+          --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
+          --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
+          --env HOME=/tmp --env XDG_CACHE_HOME=/tmp --env USER=comfy --env LOGNAME=comfy \
+          --label "io.fardust.comfyui.qa=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+          --cpus 2 --memory 4g --memory-swap 4g --pids-limit 256 \
+          "${app_environment[@]}" --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void \
+          --env PYTHONDONTWRITEBYTECODE=1 --env COMFYUI_APP_MODE_CANDIDATE_CPU=1 \
+          --env COMFYUI_PROTECTED_MASK_TEST_DEVICE=cpu \
+          --env COMFYUI_PROTECTED_MASK_CORE=0.48.0 --env COMFYUI_PROTECTED_MASK_MANAGER=V4.6 \
+          --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+          --tmpfs /stable-diffusion/user:rw,nosuid,nodev,size=64m \
+          --mount "type=bind,source=$data,target=/data,readonly" \
+          --mount "type=bind,source=$harness,target=/qa,readonly" \
+          "$image" --cpu --disable-metadata --input-directory /tmp/comfy-input \
+          --output-directory /tmp/comfy-output --temp-directory /tmp/comfy-temp --disable-all-custom-nodes \
+          --whitelist-custom-nodes fardust_optional_reference_image fardust_protected_mask)"
+        [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s\n' "$fixture" > "$work/container-id"
+        test "$(docker inspect --format '{{.Image}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CgroupnsMode}} {{json .HostConfig.PidMode}}' "$fixture")" = "$image none true private \"\""
+        docker inspect "$fixture" | jq -e --arg data "$data" --arg harness "$harness" --arg user "$uid:$gid" \
+          'length == 1 and .[0].Config.User == $user and
+           .[0].HostConfig.LogConfig.Type == "local" and
+           (.[0].HostConfig.LogConfig.Config | .["max-size"] == "2m" and .["max-file"] == "1" and .compress == "false") and
+           (.[0].Mounts | all(.Type == "tmpfs" or (.Type == "bind" and (.RW | not)))) and
+           ([.[0].Mounts[] | select(.Type == "bind") | [.Source, .Destination]] | sort) ==
+           ([[$data, "/data"], [$harness, "/qa"]] | sort)' >/dev/null
+        date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$work/container-start-time"
+        echo 'Checking CPU service readiness on the isolated loopback'
+        docker start "$fixture"
+        started="$(docker inspect --format '{{.State.StartedAt}}' "$fixture")"
+        [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(\.[0-9]+)?Z$ ]]
+        printf '%s\n' "$started" > "$work/container-generation"
+        ready_deadline=$((SECONDS + 90))
+        mask_deadline=$((SECONDS + 180))
+        sample_cpu_service() {
+          printf 'cpu-service sample_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+          awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {print "cpu-host", $0}' /proc/meminfo
+          if [[ -r /proc/pressure/memory ]]; then
+            awk '{print "cpu-host memory.pressure", $0}' /proc/pressure/memory
+          fi
+          # PID 1 and the cgroup are resolved inside the exact fixture by Docker.
+          timeout "$1" docker exec "$fixture" /bin/sh -c '
+            awk "/^VmRSS:|^VmHWM:/ {print \"cpu-service\", \$0}" /proc/1/status
+            for metric in memory.current memory.peak memory.max memory.events; do
+              file="/sys/fs/cgroup/$metric"
+              if [ -r "$file" ]; then
+                awk -v name="$metric" "{print \"cpu-cgroup\", name, \$0}" "$file"
+              fi
+            done
+            if [ "$1" = readiness ]; then
+              exec curl --noproxy "*" --fail --silent --max-time 2 \
+                --output /dev/null http://127.0.0.1:7860/system_stats
+            fi
+          ' sh "$2" >/dev/null 2>&1
+        }
+        ready=0
+        while (( SECONDS < ready_deadline )); do
+          remaining=$((ready_deadline - SECONDS))
+          if sample_cpu_service "$((remaining < 4 ? remaining : 4))" readiness; then
+            ready=1
+            break
+          fi
+          if [[ "$(docker inspect --format '{{.State.Running}}' "$fixture")" != true ]]; then
+            echo 'CPU service exited before loopback readiness' >&2
+            # Bounded exit evidence; the local log driver already caps the log at 2 MiB.
+            docker inspect --format 'cpu-exit code={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$fixture" >&2 || :
+            docker logs --tail 80 "$fixture" 2>&1 | cut -c1-300 >&2 || :
+            exit 1
+          fi
+          sleep 1
+        done
+        if (( ready != 1 )); then
+          echo 'CPU service failed to reach loopback readiness within 90 seconds' >&2
+          exit 1
+        fi
+        echo 'CPU service ready on isolated loopback'
+        remaining=$((mask_deadline - SECONDS))
+        (( remaining > 0 ))
+        echo 'Running protected-mask native witness'
+        if timeout "$remaining" docker exec "$fixture" python -I /qa/protected-mask-native.py >/dev/null 2>&1; then
+          echo 'Protected-mask native witness passed'
+        else
+          status=$?
+          sample_cpu_service 4 metrics || echo '::warning::CPU fixture was unavailable for a final scoped sample'
+          printf 'Protected-mask native witness exit %s\n' "$status" >&2
+          exit "$status"
+        fi
+        echo 'Running optional-reference native witness'
+        if timeout 180 docker exec "$fixture" python -I /qa/app-mode-native.py >/dev/null 2>&1; then
+          echo 'Optional-reference native witness passed'
+        else
+          status=$?
+          sample_cpu_service 4 metrics || echo '::warning::CPU fixture was unavailable for a final scoped sample'
+          printf 'Optional-reference native witness exit %s\n' "$status" >&2
+          exit "$status"
+        fi
+
+    - name: Record CPU failure before owned container cleanup
+      if: ${{ failure() && steps.native-cpu.outcome == 'failure' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        work="$APP_QA_WORK"
+        export DOCKER_CONFIG="$work/docker"
+        if [[ ! -s "$work/container-id" ]]; then
+          echo 'CPU failure occurred before the job recorded a fixture container'
+          exit 0
+        fi
+        fixture="$(cat "$work/container-id")"
+        [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
+        test "$(docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}} {{.Image}}' "$fixture")" = \
+          "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT $(cat "$work/image-id")"
+        docker inspect --format 'cpu-container status={{.State.Status}} pid={{.State.Pid}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started_at={{.State.StartedAt}} finished_at={{.State.FinishedAt}} memory={{.HostConfig.Memory}} memory_swap={{.HostConfig.MemorySwap}} nano_cpus={{.HostConfig.NanoCpus}} pids_limit={{.HostConfig.PidsLimit}}' "$fixture"
+        if [[ -s "$work/container-start-time" ]]; then
+          timeout 10 docker events --since "$(cat "$work/container-start-time")" --until "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" \
+            --filter "container=$fixture" --filter event=oom --filter event=die --filter event=kill --filter event=exec_die \
+            --format 'cpu-event time={{.TimeNano}} action={{.Action}} exit={{index .Actor.Attributes "exitCode"}} signal={{index .Actor.Attributes "signal"}}' ||
+            echo '::warning::Could not read the bounded CPU fixture Docker event window'
+        fi
+        echo 'Container output is intentionally kept off the workflow command stream.'
+
+    - name: Exercise packaged App Mode with Chromium and a synthetic image
+      shell: bash
+      run: |
+        set -euo pipefail
+        work="$APP_QA_WORK"
+        export DOCKER_CONFIG="$work/docker"
+        fixture="$(cat "$work/container-id")"
+        [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
+        owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        image="$(cat "$work/image-id")"
+        [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+        format='{{.Id}} {{index .Config.Labels "io.fardust.comfyui.qa"}} {{.Image}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{.State.StartedAt}} {{.NetworkSettings.SandboxID}}'
+        record="$(docker inspect --format "$format" "$fixture")"
+        read -r id label image_id network running started sandbox <<< "$record"
+        test "$id $label $image_id $network $running $started" = "$fixture $owner $image none true $(cat "$work/container-generation")"
+        [[ "$sandbox" =~ ^[0-9a-f]{64}$ ]]
+        uid="$(id -u)"
+        gid="$(id -g)"
+        [[ "$uid" != 0 ]]
+        browser="$(docker create --pull=never --network "container:$fixture" --read-only --cgroupns private --no-healthcheck \
+          --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges --init \
+          --cpus 2 --memory 2g --memory-swap 2g --pids-limit 256 --shm-size 256m \
+          --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
+          --label "io.fardust.comfyui.qa=$owner" --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+          --mount "type=bind,source=$work/toolchain,target=/toolchain,readonly" \
+          --mount "type=bind,source=$work/browser,target=/harness,readonly" \
+          --env HOME=/tmp --env CI=true --env PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+          --workdir /harness --entrypoint /toolchain/node/bin/node "$APP_QA_TOOLCHAIN_IMAGE" /harness/hosted_browser.mts)"
+        [[ "$browser" =~ ^[0-9a-f]{64}$ ]]
+        retire_browser() {
+          test "$(docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}} {{.HostConfig.NetworkMode}}' "$browser")" = "$owner container:$fixture" || return 1
+          docker rm --force "$browser" >/dev/null || return 1
+          test -z "$(docker ps -a --filter "id=$browser" --format '{{.ID}}')"
+        }
+        settle_browser_exit() {
+          local status=$?
+          trap - EXIT
+          if ! retire_browser; then
+            echo "Owned Chromium containment did not retire" >&2
+            status=1
+          fi
+          exit "$status"
+        }
+        trap settle_browser_exit EXIT
+        docker inspect "$browser" | jq -e --arg net "container:$fixture" --arg user "$uid:$gid" \
+          --arg toolchain "$work/toolchain" --arg harness "$work/browser" \
+          'length == 1 and .[0].Config.User == $user and .[0].HostConfig.ReadonlyRootfs and
+           .[0].HostConfig.NetworkMode == $net and
+           .[0].HostConfig.LogConfig.Type == "local" and
+           (.[0].HostConfig.LogConfig.Config | .["max-size"] == "2m" and .["max-file"] == "1" and .compress == "false") and
+           (.[0].Mounts | all(.Type == "tmpfs" or (.Type == "bind" and (.RW | not)))) and
+           ([.[0].Mounts[] | select(.Type == "bind") | [.Source, .Destination]] | sort) ==
+           ([[$toolchain, "/toolchain"], [$harness, "/harness"]] | sort)' >/dev/null
+        test "$(docker inspect --format "$format" "$fixture")" = "$record"
+        if ! timeout 180 docker start --attach "$browser" >/dev/null 2>&1 ||
+           [[ "$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$browser")" != 'false 0' ]]; then
+          echo 'Isolated Chromium App Mode witness failed' >&2
+          exit 1
+        fi
+        test "$(docker inspect --format "$format" "$fixture")" = "$record"
+        echo 'Isolated Chromium App Mode witness completed'
+
+    - name: Remove the qualification container
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -n "${APP_QA_WORK:-}" && -s "$APP_QA_WORK/container-id" ]]; then
+          export DOCKER_CONFIG="$APP_QA_WORK/docker"
+          fixture="$(cat "$APP_QA_WORK/container-id")"
+          [[ "$fixture" =~ ^[0-9a-f]{64}$ ]]
+          test "$(docker inspect --format '{{index .Config.Labels "io.fardust.comfyui.qa"}}' "$fixture")" = \
+            "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker rm --force "$fixture"
+          test -z "$(docker ps -a --filter "id=$fixture" --format '{{.ID}}')"
+        fi
+
+
+    - name: Record successful native CPU and Chromium qualification
+      id: certificate
+      shell: bash
+      run: |
+        set -euo pipefail
+        image="$(cat "$APP_QA_WORK/image-id")"
+        [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+        printf 'image_id=%s\n' "$image" >> "$GITHUB_OUTPUT"
+        printf 'Native App Mode CPU and Chromium passed for image config %s.\n' "$image" >> "$GITHUB_STEP_SUMMARY"

@@ -7,7 +7,7 @@ ARG FRONTEND_MANIFEST_SHA256
 LABEL io.fardust.comfyui.candidate="optional-reference-app-mode" \
       io.fardust.comfyui.carrier="${COMFYUI_CARRIER}" \
       io.fardust.comfyui.frontend-base="bbd4f88a9dd8e0f91d7b027d3f44b578b170e560" \
-      io.fardust.comfyui.frontend-tree="87f441fac51ef8520e7231b0701d43713f6a083e" \
+      io.fardust.comfyui.frontend-tree="a727f9642c9eaab007d58b4f82955d958a92c223" \
       io.fardust.comfyui.frontend-manifest-sha256="${FRONTEND_MANIFEST_SHA256}"
 
 COPY frontend/ /opt/comfy-app-mode/

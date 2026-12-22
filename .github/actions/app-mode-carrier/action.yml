@@ -1,0 +1,78 @@
+name: Verify the signed App Mode stock carrier
+description: Confirm the preserved stock recipe and retrieve only its pinned OCI metadata
+inputs:
+  dockerfile:
+    description: The selected canonical stock variant
+    required: true
+outputs:
+  reference:
+    description: Immutable approved OCI carrier in the authorized destination repository
+    value: ${{ steps.carrier.outputs.reference }}
+  manifest:
+    description: Local path to the immutable carrier manifest
+    value: ${{ steps.carrier.outputs.manifest }}
+  config:
+    description: Local path to the immutable carrier image config
+    value: ${{ steps.carrier.outputs.config }}
+  variant:
+    description: Exact qualified image variant
+    value: ${{ steps.carrier.outputs.variant }}
+runs:
+  using: composite
+  steps:
+    - name: Bind the selected variant to signed v1.8.0
+      id: carrier
+      shell: bash
+      env:
+        DOCKERFILE_PATH: ${{ inputs.dockerfile }}
+      run: |
+        set -euo pipefail
+        case "$DOCKERFILE_PATH" in
+          images/Dockerfile)
+            variant=comfyui
+            digest=sha256:6f9fa404ff73b03f77c24bc3d6d5a50a44f466e00cfbb9c7f6943d7fd9606843
+            ;;
+          images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile)
+            variant=comfyui-cuda12.8-cudnn9-runtime
+            digest=sha256:e6ffb5f5084599c04906562a5f88063ff18d06ba3c69bed03d3d104fb2284c47
+            ;;
+          *)
+            echo 'Unrecognized signed carrier variant' >&2
+            exit 1
+            ;;
+        esac
+        work="$(mktemp -d "$RUNNER_TEMP/comfy-stock-carrier.XXXXXXXX")"
+        export GNUPGHOME="$work/gnupg"
+        mkdir -m 700 "$GNUPGHOME"
+        printf '%s  %s\n' cc709c272cac112a7d8a6d6379098d9d0a4a9ee114d76a211da79318d8ed27c0 \
+          docs/agent-signing-public.asc | sha256sum --check --strict -
+        gpg --batch --import docs/agent-signing-public.asc
+        ref=refs/qa/app-mode-stock-carrier
+        git fetch --no-tags --depth=1 origin "refs/tags/v1.8.0:$ref"
+        test "$(git cat-file -t "$ref")" = tag
+        test "$(git rev-parse "$ref")" = 53647f05ebbd3af07a647680b9661fb2402732c8
+        test "$(git rev-parse "$ref^{commit}")" = 6d87aabab43273b4ed2178cca2c5c5fc32724431
+        git verify-tag --raw "$ref" 2> "$work/validsig.txt"
+        awk '/^\[GNUPG:\] VALIDSIG / { ok += ($NF == "1AF0DEB701E00FAAC58A16388BA5BDD9DF9E6EBD") } END { exit ok != 1 }' "$work/validsig.txt"
+
+        git show "$ref^{commit}:$DOCKERFILE_PATH" > "$work/signed-stock"
+        awk '/^# The named local build context/ { exit }
+             NR > 1 { print previous }
+             { sub(/ AS stock$/, ""); previous = $0 }' "$DOCKERFILE_PATH" > "$work/candidate-stock"
+        if ! cmp -s "$work/signed-stock" "$work/candidate-stock" ||
+           ! git diff --quiet "$ref^{commit}" HEAD -- config tools/output-gallery .dockerignore; then
+          echo 'Stock carrier source drifted. Qualify and sign the new stock base before rebasing this overlay.' >&2
+          exit 1
+        fi
+        base="us-central1-docker.pkg.dev/landing-fardust/public-docker/$variant"
+        url="https://us-central1-docker.pkg.dev/v2/landing-fardust/public-docker/$variant"
+        curl --disable --fail --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
+          --max-filesize 262144 --header 'Accept: application/vnd.oci.image.manifest.v1+json' \
+          --output "$work/manifest.json" "$url/manifests/$digest"
+        printf '%s  %s\n' "${digest#sha256:}" "$work/manifest.json" | sha256sum --check --strict -
+        config="$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$work/manifest.json")"
+        curl --disable --fail --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
+          --max-filesize 262144 --output "$work/config.json" "$url/blobs/$config"
+        printf '%s  %s\n' "${config#sha256:}" "$work/config.json" | sha256sum --check --strict -
+        printf 'reference=%s\nmanifest=%s\nconfig=%s\nvariant=%s\n' \
+          "$base@$digest" "$work/manifest.json" "$work/config.json" "$variant" >> "$GITHUB_OUTPUT"

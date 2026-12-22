@@ -248,6 +248,14 @@ Consequences: resuming an immutable tag costs kilobytes instead of the image siz
 Verification: `tests/test_registry_egress_guard.py` covers single-image and index
 results, a missing label, unreadable metadata, timeouts and digest-only references.
 
+The qualified App Mode publisher keeps the same no-layer-read requirement
+with a stronger resume check. It compares existing immutable aliases with
+the independently approved manifest digest, whose verified config already
+binds the revision. It reads only manifests and blob descriptors for resume
+and rechecks every alias before reporting completion. The registry-identity
+job uses the verified same-run approval and cannot run the repository's metadata
+reader. See [the App Mode qualification ADR](comfyui_optional_reference_packaging_adr.md).
+
 ## Core 0.48.0 qualification
 
 Both variants use the [upstream v0.48.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.48.0), which also pins Manager 4.6, Frontend 1.61.13, Comfy AIMDO 0.6.2, and Comfy Kitchen 0.2.43. The PyPI releases publish Linux x86-64 wheels usable on Python 3.12 for both native packages. Core does not request the optional CUDA 13 cuBLAS extra. The image checks installed versions after resolution and retains the existing PyTorch CUDA 12.8 pins. Manager 4.6 includes fixes to keep installed Torch builds when managing node packs. The build still uses the paired upstream requirement, with no install or update hook added.
