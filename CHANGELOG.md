@@ -22,6 +22,7 @@
 - Preserve the 6 GiB App Mode sandbox and record the full frontend typecheck requirement for both release variants.
 - Give the App Mode application typecheck 5.5 GiB of V8 old space inside the unchanged 6 GiB sandbox. The full application program exceeded the previous 4 GiB limit in both release variants; the measurements are in the packaging ADR.
 - Label every App Mode image with the final patched frontend tree that the qualifier and the OCI delta pin, instead of the product tree from before the declaration patch.
+- Name the user of the App Mode CPU qualification container so PyTorch can resolve its cache directory under the runner UID, which the image has no passwd entry for.
 
 - Package the native optional reference and protected mask nodes with the reviewed App Mode frontend in both release images. Set `COMFYUI_APP_MODE_ENABLED=true` to activate the package. Native CPU and Chromium results identify each image before publication.
 - ComfyUI v0.47.0 introduced the native Depth Anything 3 and Qwen Image 2.1 nodes to these images. CPU startup checks continue to verify their registered schemas on v0.48.0 without loading model weights.

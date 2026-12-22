@@ -68,7 +68,9 @@ runs:
         fixture="$(docker create --pull=never --network=none --read-only --cgroupns private --no-healthcheck \
           --user "$uid:$gid" --cap-drop ALL --security-opt no-new-privileges \
           --log-driver local --log-opt max-size=2m --log-opt max-file=1 --log-opt compress=false \
-          --env HOME=/tmp --env XDG_CACHE_HOME=/tmp \
+          # The mapped UID has no passwd entry; PyTorch's cache directory calls getpass.getuser(),
+          # which reads these variables before it falls back to the passwd database.
+          --env HOME=/tmp --env XDG_CACHE_HOME=/tmp --env USER=comfy --env LOGNAME=comfy \
           --label "io.fardust.comfyui.qa=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
           --cpus 2 --memory 4g --memory-swap 4g --pids-limit 256 \
           "${app_environment[@]}" --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void \
