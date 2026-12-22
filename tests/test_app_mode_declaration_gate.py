@@ -168,3 +168,16 @@ def test_declaration_failure_projects_only_a_scoped_fixed_marker(
     assert diagnostics == ([f"Advisory frontend declarations: failed_step={sample}"] if visible else [])
     reference_diagnostics = [line for line in result.stdout.splitlines() if line.startswith("Advisory frontend references:")]
     assert reference_diagnostics == ([f"Advisory frontend references: failure_code={reference_code}"] if show_code else [])
+
+
+def test_every_image_labels_the_final_patched_frontend_tree() -> None:
+    # The qualifier pins the image to the final tree (product patch plus declarations).
+    action = yaml.safe_load((ACTION_ROOT / "action.yml").read_text(encoding="utf-8"))
+    final_tree = action["runs"]["steps"][0]["env"]["FRONTEND_TREE"]
+    product_tree = action["runs"]["steps"][0]["env"]["FRONTEND_PRODUCT_TREE"]
+    assert final_tree != product_tree
+    for name in ("images/Dockerfile", "images/comfyui-cuda12.8-cudnn9-runtime/Dockerfile",
+                 "tools/optional-reference-node/candidate/Dockerfile"):
+        dockerfile = (ROOT / name).read_text(encoding="utf-8")
+        assert f'io.fardust.comfyui.frontend-tree="{final_tree}"' in dockerfile, name
+        assert product_tree not in dockerfile, name
