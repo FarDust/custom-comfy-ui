@@ -4,12 +4,35 @@ import pytest
 
 from inpaint_run.application.run import run, wait_for_outputs
 from inpaint_run.domain import workflow
-from inpaint_run.domain.errors import ExecutionError, MissingDependencyError, ServerError
+from inpaint_run.domain.errors import (
+    AdmissionRefusedError,
+    AdmissionSourceError,
+    ExecutionError,
+    MissingDependencyError,
+    ServerError,
+)
+
+_PROBE = _POLICY = None
 
 
-def _run(client, graph, req):
+@pytest.fixture(autouse=True)
+def _admitting(ok_probe, policy):
+    """Every test in this module runs on an admitting host unless it overrides the probe."""
+    global _PROBE, _POLICY
+    _PROBE, _POLICY = ok_probe, policy
+
+
+def _run(client, graph, req, probe=None):
     return run(
-        client, graph, req, timeout_s=10, poll_s=0, sleep=lambda _: None, token=lambda: "tok"
+        client,
+        graph,
+        req,
+        timeout_s=10,
+        poll_s=0,
+        probe=probe or _PROBE,
+        policy=_POLICY,
+        sleep=lambda _: None,
+        token=lambda: "tok",
     )
 
 
@@ -37,7 +60,16 @@ def test_run_upload_names_differ_per_run(graph, make_object_info, make_request, 
     names = []
     for _ in range(2):
         client = FakeClient(make_object_info(), [done(workflow.save_node_id(graph))])
-        run(client, graph, make_request(), timeout_s=1, poll_s=0, sleep=lambda _: None)
+        run(
+            client,
+            graph,
+            make_request(),
+            timeout_s=1,
+            poll_s=0,
+            probe=_PROBE,
+            policy=_POLICY,
+            sleep=lambda _: None,
+        )
         names.append(client.uploads[0])
     assert names[0] != names[1]
 
@@ -103,3 +135,31 @@ def test_wait_completed_without_outputs(FakeClient, history_entry):
         wait_for_outputs(
             FakeClient({}, [history_entry()]), "p", timeout_s=5, poll_s=0, sleep=lambda _: None
         )
+
+
+def test_run_refused_below_commit_headroom_touches_nothing(
+    graph, make_object_info, make_request, FakeClient, FakeProbe, reading
+):
+    client = FakeClient(make_object_info(), [None])
+    with pytest.raises(AdmissionRefusedError, match="2026-12-22T12:00:05Z.*FreeVirtualMemory"):
+        _run(client, graph, make_request(), FakeProbe(reading(virtual_gib=7.2)))
+    assert client.uploads == [] and client.submitted is None
+
+
+def test_run_refused_when_volume_nearly_full(
+    graph, make_object_info, make_request, FakeClient, FakeProbe, reading
+):
+    client = FakeClient(make_object_info(), [None])
+    with pytest.raises(AdmissionRefusedError, match=r"I: free 0\.42 GiB < 6\.00 GiB"):
+        _run(client, graph, make_request(), FakeProbe(reading(volume_gib=0.42)))
+    assert client.uploads == [] and client.submitted is None
+
+
+def test_run_unreadable_source_is_explicit_not_admitted(
+    graph, make_object_info, make_request, FakeClient, FakeProbe
+):
+    client = FakeClient(make_object_info(), [None])
+    probe = FakeProbe(error=AdmissionSourceError("WMI query failed"))
+    with pytest.raises(AdmissionSourceError, match="WMI query failed"):
+        _run(client, graph, make_request(), probe)
+    assert client.uploads == [] and client.submitted is None

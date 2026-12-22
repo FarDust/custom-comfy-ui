@@ -7,23 +7,29 @@ import typer
 from pydantic import ValidationError
 from rich.console import Console
 
+from inpaint_run.adapters.host_probe import WindowsHostProbe
 from inpaint_run.adapters.http_client import HttpComfyClient
 from inpaint_run.adapters.settings import Settings
 from inpaint_run.application.run import RunRequest, run
-from inpaint_run.domain import preflight, workflow
-from inpaint_run.domain.errors import InpaintError
+from inpaint_run.domain import admission, preflight, workflow
+from inpaint_run.domain.errors import AdmissionRefusedError, InpaintError
 
 app = typer.Typer(help="Run the inpaint-crop-stitch ComfyUI workflow.", no_args_is_help=True)
 err = Console(stderr=True)
+EXIT_REFUSED = 3  # admission refused: nothing submitted, safe to retry later
+
+
+def _settings() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as exc:
+        err.print(f"[red]configuration error[/red]: {exc}\nSet INPAINT_COMFYUI_URL.")
+        raise typer.Exit(2) from exc
 
 
 def _build() -> tuple[Settings, HttpComfyClient, workflow.Graph]:
     """Composition root: the only place settings are read and adapters are built."""
-    try:
-        settings = Settings()
-    except ValidationError as exc:
-        err.print(f"[red]configuration error[/red]: {exc}\nSet INPAINT_COMFYUI_URL.")
-        raise typer.Exit(2) from exc
+    settings = _settings()
     graph = workflow.load_graph(settings.workflow_path)
     client = HttpComfyClient(str(settings.comfyui_url), timeout_s=settings.http_timeout_s)
     return settings, client, graph
@@ -47,7 +53,12 @@ def run_cmd(
                 RunRequest(image=image, mask=mask, prompt=prompt, output=output, seed=seed),
                 timeout_s=settings.timeout_s,
                 poll_s=settings.poll_interval_s,
+                probe=WindowsHostProbe(),
+                policy=settings.admission_policy(),
             )
+    except AdmissionRefusedError as exc:
+        err.print(f"[yellow]refused[/yellow]: {exc}")
+        raise typer.Exit(EXIT_REFUSED) from exc
     except InpaintError as exc:
         err.print(f"[red]failed[/red]: {exc}")
         raise typer.Exit(1) from exc
@@ -66,3 +77,21 @@ def check_cmd() -> None:
         err.print(f"[red]failed[/red]: {exc}")
         raise typer.Exit(1) from exc
     typer.echo("ok")
+
+
+@app.command("admit")
+def admit_cmd() -> None:
+    """Read-only: print the live host reading and exit 3 when admission would be refused."""
+    try:
+        reading = admission.admit(WindowsHostProbe(), _settings().admission_policy())
+    except AdmissionRefusedError as exc:
+        err.print(f"[yellow]refused[/yellow]: {exc}")
+        raise typer.Exit(EXIT_REFUSED) from exc
+    except InpaintError as exc:
+        err.print(f"[red]failed[/red]: {exc}")
+        raise typer.Exit(1) from exc
+    typer.echo(
+        f"admitted at {reading.stamp}: FreeVirtualMemory "
+        f"{reading.free_virtual_bytes / admission.GIB:.2f} GiB, "
+        f"{reading.volume} free {reading.volume_free_bytes / admission.GIB:.2f} GiB"
+    )

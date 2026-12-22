@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ import pytest
 from inpaint_run.adapters.settings import DEFAULT_WORKFLOW
 from inpaint_run.application.run import RunRequest
 from inpaint_run.domain import workflow
+from inpaint_run.domain.admission import GIB, AdmissionPolicy, HostReading
 from inpaint_run.domain.history import HistoryEntry
 
 
@@ -113,3 +115,48 @@ def _history_entry() -> Callable[..., dict[str, Any]]:
 @pytest.fixture(name="done")
 def _done() -> Callable[[str], dict[str, Any]]:
     return done
+
+
+class FakeProbe:
+    """HostProbe returning a fixed reading, or failing like an unreadable source."""
+
+    def __init__(self, reading: HostReading | None = None, error: Exception | None = None):
+        self.reading, self.error, self.calls = reading, error, 0
+
+    def read(self, volume: str) -> HostReading:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        assert self.reading is not None
+        return self.reading
+
+
+def reading(*, virtual_gib: float = 30.0, volume_gib: float = 20.0) -> HostReading:
+    return HostReading(
+        free_virtual_bytes=int(virtual_gib * GIB),
+        volume="I:",
+        volume_free_bytes=int(volume_gib * GIB),
+        observed_at=datetime(2026, 12, 22, 12, 0, 5, tzinfo=UTC),
+    )
+
+
+@pytest.fixture
+def policy() -> AdmissionPolicy:
+    return AdmissionPolicy(
+        volume="I:", min_free_virtual_bytes=12 * GIB, min_volume_free_bytes=6 * GIB
+    )
+
+
+@pytest.fixture
+def ok_probe() -> FakeProbe:
+    return FakeProbe(reading())
+
+
+@pytest.fixture(name="FakeProbe")
+def _fake_probe() -> type[FakeProbe]:
+    return FakeProbe
+
+
+@pytest.fixture(name="reading")
+def _reading() -> Callable[..., HostReading]:
+    return reading

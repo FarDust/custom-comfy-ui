@@ -19,3 +19,14 @@ class ServerError(InpaintError):
 
 class ExecutionError(InpaintError):
     """ComfyUI accepted the prompt but execution failed or timed out."""
+
+
+class AdmissionSourceError(InpaintError):
+    """The host reading needed to admit a job is missing or unreadable.
+
+    Admission never defaults to "admit" when the measurement fails.
+    """
+
+
+class AdmissionRefusedError(InpaintError):
+    """The host is below an admission threshold; the job was not submitted."""

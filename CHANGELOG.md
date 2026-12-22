@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Inpaint run admission
+
+- `tools/inpaint-run` 0.2.0: admit a job only while `Win32_OperatingSystem.FreeVirtualMemory` is at least 12 GiB and `I:` has at least 6 GiB free. A refusal reports the live reading and its UTC stamp and exits 3 before any upload or submit; an unreadable source exits 1. Adds `inpaint-run admit` and the `INPAINT_ADMISSION_*` settings; `run()` now requires `probe` and `policy`. Decision in `docs/adr/comfyui_commit_admission_adr.md`.
+
 ### Saved outputs
 
 - Require an approved dedicated POSIX mount and an initialized catalog before enabling Saved outputs. Add explicit initialization, legacy migration with version-preserving rollback snapshots, checked SQLite backup and digest-bound restore without replacing an existing catalog.

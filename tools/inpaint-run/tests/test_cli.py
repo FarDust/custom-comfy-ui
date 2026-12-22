@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 from typer.testing import CliRunner
 
 from inpaint_run.adapters.http_client import HttpComfyClient
@@ -12,6 +13,12 @@ from inpaint_run.cli import main
 from inpaint_run.domain import workflow
 
 BASE = "http://comfy.test"
+
+
+@pytest.fixture(autouse=True)
+def _admitting_host(monkeypatch, ok_probe):
+    """CLI tests never read the real host; admission tests replace this probe."""
+    monkeypatch.setattr(main, "WindowsHostProbe", lambda: ok_probe)
 
 
 def use_transport(monkeypatch, handler) -> None:
@@ -126,3 +133,45 @@ def test_cli_run_empty_download_fails(monkeypatch, tmp_path, graph, make_object_
     result = CliRunner().invoke(main.app, _args(tmp_path))
     assert result.exit_code == 1 and "empty" in result.output
     assert not (tmp_path / "out.png").exists()
+
+
+def _probe(monkeypatch, probe) -> None:
+    monkeypatch.setattr(main, "WindowsHostProbe", lambda: probe)
+
+
+def test_cli_admit_refused_exits_3_with_reading(monkeypatch, tmp_path, FakeProbe, reading):
+    monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
+    monkeypatch.chdir(tmp_path)
+    _probe(monkeypatch, FakeProbe(reading(virtual_gib=5.0)))
+    result = CliRunner().invoke(main.app, ["admit"])
+    assert result.exit_code == 3 and "5.00 GiB < 12.00 GiB" in result.output
+
+
+def test_cli_admit_ok_prints_reading(monkeypatch, tmp_path, FakeProbe, reading):
+    monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
+    monkeypatch.chdir(tmp_path)
+    _probe(monkeypatch, FakeProbe(reading()))
+    result = CliRunner().invoke(main.app, ["admit"])
+    assert result.exit_code == 0 and "admitted at 2026-12-22T12:00:05Z" in result.stdout
+
+
+def test_cli_admit_unreadable_source_exits_1(monkeypatch, tmp_path, FakeProbe):
+    from inpaint_run.domain.errors import AdmissionSourceError
+
+    monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
+    monkeypatch.chdir(tmp_path)
+    _probe(monkeypatch, FakeProbe(error=AdmissionSourceError("WMI down")))
+    result = CliRunner().invoke(main.app, ["admit"])
+    assert result.exit_code == 1 and "WMI down" in result.output
+
+
+def test_cli_run_refused_exits_3_before_any_request(monkeypatch, tmp_path, FakeProbe, reading):
+    monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.png").write_bytes(b"x")
+    (tmp_path / "m.png").write_bytes(b"y")
+    seen = []
+    use_transport(monkeypatch, lambda request: seen.append(request) or httpx.Response(500))
+    _probe(monkeypatch, FakeProbe(reading(volume_gib=0.4)))
+    result = CliRunner().invoke(main.app, ["run", "a.png", "m.png", "-p", "scarf"])
+    assert result.exit_code == 3 and "admission refused" in result.output and seen == []
