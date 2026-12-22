@@ -10,6 +10,10 @@ from inpaint_run.domain.admission import GIB, AdmissionPolicy
 # tools/inpaint-run/src/inpaint_run/adapters/settings.py: the repository root is parents[5]
 DEFAULT_WORKFLOW = Path(__file__).resolve().parents[5] / "workflows" / "inpaint-crop-stitch.json"
 
+# Accepted threshold ranges in GiB (docs/adr/comfyui_commit_admission_adr.md).
+MIN_VIRTUAL_GIB, MAX_VIRTUAL_GIB = 8.0, 64.0
+MIN_VOLUME_GIB, MAX_VOLUME_GIB = 4.0, 256.0
+
 
 class Settings(BaseSettings):
     """Environment-driven configuration (INPAINT_*). The URL is required: no default host."""
@@ -23,8 +27,13 @@ class Settings(BaseSettings):
     http_timeout_s: float = Field(default=30.0, gt=0)
     # Admission thresholds, reviewed 2027-01-19 (docs/adr/comfyui_commit_admission_adr.md).
     admission_volume: str = Field(default="I:", pattern=r"^[A-Za-z]:$")
-    admission_min_free_virtual_gib: float = Field(default=12.0, gt=0)
-    admission_min_volume_free_gib: float = Field(default=6.0, gt=0)
+    # Bounds keep the gate effective and the value finite; as decided in the ADR above.
+    admission_min_free_virtual_gib: float = Field(
+        default=12.0, ge=MIN_VIRTUAL_GIB, le=MAX_VIRTUAL_GIB, allow_inf_nan=False
+    )
+    admission_min_volume_free_gib: float = Field(
+        default=6.0, ge=MIN_VOLUME_GIB, le=MAX_VOLUME_GIB, allow_inf_nan=False
+    )
 
     def admission_policy(self) -> AdmissionPolicy:
         return AdmissionPolicy(

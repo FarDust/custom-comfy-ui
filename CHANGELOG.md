@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-22
+
 ### Inpaint run admission
 
-- `tools/inpaint-run` 0.2.0: admit a job only while `Win32_OperatingSystem.FreeVirtualMemory` is at least 12 GiB and `I:` has at least 6 GiB free. A refusal reports the live reading and its UTC stamp and exits 3 before any upload or submit; an unreadable source exits 1. Adds `inpaint-run admit` and the `INPAINT_ADMISSION_*` settings; `run()` now requires `probe` and `policy`. Decision in `docs/adr/comfyui_commit_admission_adr.md`.
+- `tools/inpaint-run` 0.2.0: admit a job only while `Win32_OperatingSystem.FreeVirtualMemory` is at least 12 GiB and `I:` has at least 6 GiB free. A refusal reports the live reading and its UTC stamp and exits 3 before any upload or submit; an unreadable source exits 1. Adds `inpaint-run admit` and the `INPAINT_ADMISSION_*` settings, which accept 8 to 64 GiB (commit) and 4 to 256 GiB (volume) and reject `inf` and `nan`. Decision in `docs/adr/comfyui_commit_admission_adr.md`.
+- Breaking Python API (acceptable in 0.x): `inpaint_run.application.run.run()` now requires the `probe` and `policy` arguments; callers inject them from the composition root.
 
 ### Saved outputs
 

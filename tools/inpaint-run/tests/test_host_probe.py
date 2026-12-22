@@ -67,6 +67,55 @@ def test_wmi_unusable_value_is_explicit_error(monkeypatch, raw):
         host_probe._query_free_virtual_kib()
 
 
+def _fake_pythoncom(monkeypatch, *, init=None):
+    calls = []
+
+    def co_init():
+        calls.append("init")
+        if init is not None:
+            raise init
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(
+        sys.modules,
+        "pythoncom",
+        SimpleNamespace(CoInitialize=co_init, CoUninitialize=lambda: calls.append("uninit")),
+    )
+    return calls
+
+
+def test_wmi_query_failure_is_explicit_and_uninitializes_com(monkeypatch):
+    calls = _fake_pythoncom(monkeypatch)
+
+    def boom():
+        raise OSError("RPC server unavailable")
+
+    monkeypatch.setattr(host_probe, "_wmi_free_virtual_values", boom)
+    with pytest.raises(AdmissionSourceError, match="WMI query .* failed: RPC server") as caught:
+        host_probe._query_free_virtual_kib()
+    assert isinstance(caught.value.__cause__, OSError)
+    assert calls == ["init", "uninit"]
+
+
+def test_com_initialize_failure_is_explicit_not_admitted(monkeypatch):
+    calls = _fake_pythoncom(monkeypatch, init=RuntimeError("COM unavailable"))
+    monkeypatch.setattr(host_probe, "_wmi_free_virtual_values", lambda: [1])
+    with pytest.raises(AdmissionSourceError, match="WMI query .* failed: COM unavailable"):
+        host_probe._query_free_virtual_kib()
+    assert calls == ["init"]
+
+
+def test_probe_read_propagates_wmi_failure_without_a_reading(monkeypatch):
+    _fake_pythoncom(monkeypatch)
+
+    def boom():
+        raise OSError("access denied")
+
+    monkeypatch.setattr(host_probe, "_wmi_free_virtual_values", boom)
+    with pytest.raises(AdmissionSourceError, match="access denied"):
+        host_probe.WindowsHostProbe().read("I:")
+
+
 def test_wmi_row_count_not_one_is_explicit_error(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setitem(

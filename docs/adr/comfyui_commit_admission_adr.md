@@ -21,9 +21,22 @@ Behavior:
 
 - `inpaint_run.domain.admission` holds the typed `HostReading`, `AdmissionPolicy`, the `HostProbe` port and `admit()`. `adapters/host_probe.py` is the Windows adapter; the composition root (`cli/main.py`) injects it, and `run()` requires `probe` and `policy`.
 - A refusal raises `AdmissionRefusedError` whose message carries the live values, each threshold and the UTC stamp of the reading, and states that nothing was submitted. The CLI prints it and exits 3, which callers treat as "retry later", distinct from failure (exit 1).
-- A missing or unreadable source (WMI error, volume missing, a non-Windows host) raises `AdmissionSourceError`, exit 1. The decision never falls back to "admit" and there is no bypass setting.
+- A missing or unreadable source (WMI error, volume missing, a non-Windows host) raises `AdmissionSourceError`, exit 1. The decision never falls back to "admit". There is no switch that turns the gate off: the two thresholds are tunable only inside fixed bounds (see "Threshold bounds"), and `inf`, `nan` or out-of-range values fail settings validation with a clear error.
 - `inpaint-run admit` is a read-only command that prints the reading and exits 3 when a run would be refused.
 - Admission is a measured signal against one budget per host, not a lock or a serial queue: any number of agents may run concurrently while headroom holds, as in the parallel-agents policy (ledger, not locks). Admission is checked at submit time and is not a reservation, so concurrent submitters can each pass the check; the backend queue remains the ordering mechanism.
+
+### Threshold bounds
+
+| Setting | Accepted range | Why |
+| --- | --- | --- |
+| `INPAINT_ADMISSION_MIN_FREE_VIRTUAL_GIB` | 8 to 64 GiB (default 12) | The floor is the roughly 8 GB of commit that one SAM3 plus SDXL load adds: a lower threshold would admit a job the host cannot absorb, which is the gate disabled in practice. The ceiling sits below the 74.5 GB commit limit, so a typo cannot make every job refuse for good. |
+| `INPAINT_ADMISSION_MIN_VOLUME_FREE_GIB` | 4 to 256 GiB (default 6) | The floor is the 4 GiB `I:` alarm floor in force since 2026-12-18. The ceiling is a sanity cap above any volume this host uses for the pagefile. |
+
+Both fields reject `inf` and `nan` at validation, so a non-finite value fails with a settings error instead of a traceback in the byte conversion. `tests/test_settings.py` covers the bounds and the rejection.
+
+### Intended refusal on a low-commit host
+
+The live reading on 2026-12-22 was about 4.1 GiB against the 12 GiB threshold, so `inpaint-run` is refused on gabriel-pc while the host is low on commit. This is intended: it protects the host (the 2026-12-19 `I:` exhaustion), the refusal is explicit (exit 3, live values and UTC stamp, nothing uploaded or submitted) and it never passes silently. A human recovers by freeing commit (close memory-heavy applications or let the VM release memory) until `inpaint-run admit` exits 0, then retries. There is no bypass.
 
 ## Alternatives
 
