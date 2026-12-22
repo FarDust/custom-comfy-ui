@@ -55,6 +55,7 @@ def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     assert '--mount "type=bind,source=$work/toolchain,target=/toolchain,readonly"' in offline["run"]
     assert offline["run"].index("stock_phase application /bin/sh") < offline["run"].index("pnpm run build:dist")
     assert 'application_args:["--noEmit","--project","tsconfig.app-mode-declarations.json"]' in assembly["run"]
+    assert 'application_node_args:["--no-experimental-webstorage","--max-old-space-size=5632"]' in assembly["run"]
     for name in ("reusable-build.yml", "deploy-to-gcp.yml"):
         workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
         assert "uses: ./.github/actions/app-mode-prepare" in workflow
@@ -75,7 +76,7 @@ def test_production_gate_preserves_checks_and_stops_on_first_failure(tmp_path: P
     fake_node.write_text(
         """#!/bin/sh
 set -eu
-test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=4096"
+test "$1 $2" = "--no-experimental-webstorage --max-old-space-size=5632"
 shift 2
 case "$1" in
   */declaration-guard.cjs)

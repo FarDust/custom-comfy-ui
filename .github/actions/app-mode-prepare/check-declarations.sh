@@ -8,8 +8,11 @@ tools="$(dirname "$0")"
 design="$frontend/packages/design-system"
 consumer="$frontend/tsconfig.app-mode-declarations.json"
 
+# The full application program needs more than 5 GiB of V8 old space and fits
+# the 6 GiB sandbox at 5.5 GiB; as decided in docs/adr/comfyui_optional_reference_packaging_adr.md.
+old_space=5632
 node_check() {
-  "$node" --no-experimental-webstorage --max-old-space-size=4096 "$@"
+  "$node" --no-experimental-webstorage "--max-old-space-size=$old_space" "$@"
 }
 vue() {
   node_check "$frontend/node_modules/vue-tsc/bin/vue-tsc.js" "$@" --pretty false

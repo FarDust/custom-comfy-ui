@@ -666,12 +666,13 @@ def test_stock_sampler_scopes_rss_and_ignores_failed_queries(tmp_path, mode, rss
         "23 20 999999 unexpected ::error::untrusted",
     ]
     explicit = f"{node} --no-experimental-webstorage --max-old-space-size=4096"
+    explicit_app = f"{node} --no-experimental-webstorage --max-old-space-size=5632"
     if mode == "explicit-packages":
         rows.append(f"24 19 134000 {explicit} /output/frontend/node_modules/vue-tsc/bin/vue-tsc.js "
                     "-b /output/frontend/tsconfig.packages.json")
     if mode in {"explicit-app", "foreign-app"}:
         root = "/output/frontend" if mode == "explicit-app" else "/foreign"
-        rows.append(f"25 19 145000 {explicit} {root}/node_modules/vue-tsc/bin/vue-tsc.js "
+        rows.append(f"25 19 145000 {explicit_app} {root}/node_modules/vue-tsc/bin/vue-tsc.js "
                     "--noEmit --project /output/frontend/tsconfig.app-mode-declarations.json "
                     "--tsBuildInfoFile /output/app-mode-types.y0M15UzM/application.tsbuildinfo --pretty false")
     snapshot = "\n".join(rows)
@@ -990,4 +991,7 @@ def test_application_typecheck_preserves_the_approved_memory_budget() -> None:
     commands = run_step("app-mode-prepare", "Fetch only lock-bound packages and build in isolated containers")
     assert commands.count("--max-old-space-size=4096") >= 2
     assert "--max-old-space-size=8192" not in commands
+    # The application check needs more than 5 GiB of old space but must leave
+    # headroom below the 6 GiB cgroup; see the ADR's typecheck memory budget.
+    assert "old_space=5632" in (ACTIONS / "app-mode-prepare" / "check-declarations.sh").read_text(encoding="utf-8")
     assert "--memory 6g --memory-swap 6g" in commands

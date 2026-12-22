@@ -437,6 +437,35 @@ Retain the 6 GiB no-swap sandbox and full application and bundle checks.
 Qualification requires a completed, independently measured cold run under
 that limit for both variants. Additional memory is diagnostic only.
 
+#### Amendment 2026-12-22: application check old space is 5.5 GiB
+
+Run 50717358342 reached the application check for the first time after the
+declaration roots were closed, and both variants failed there with the V8
+heap limit at 4 GiB. The failure is a real heap requirement, not a type cycle
+introduced by the closure fixes. A cold reproduction of the exact pinned
+frontend (commit `bbd4f88a`, both patches, frozen install, Node 26.8.2,
+vue-tsc 3.3.11, TypeScript 6.0.3) ran the production gate in a network-disabled
+container with `--cpus 2 --memory 6g --memory-swap 6g`:
+
+| Old-space limit | Container limit | Result | Cgroup peak |
+| --- | --- | --- | --- |
+| 4096 MiB | 6 GiB | heap limit (CI run 50717358342) | 6.44 GB |
+| 5120 MiB | 6 GiB | heap limit after 205 s | 5.82 GB |
+| 5632 MiB | 6 GiB | passed in 227 s, no OOM kill | 6.32 GB |
+| 6144 MiB | 8 GiB | passed in 214 s | 6.36 GB |
+
+The program has 10,464 files, so the need lies between 5 and 5.5 GiB. The
+cgroup peak includes reclaimable file cache. Set the old-space limit of the
+application check to 5632 MiB inside the unchanged 6 GiB, no-swap sandbox. This
+supersedes the 4 GiB limit for that phase only: the package declaration build
+keeps 4096 MiB, and the Vite bundle keeps the upstream options. Alternatives:
+raising the sandbox to 8 GiB would change the approved budget for both
+variants; excluding tests and stories from the derived configuration would
+drop checked application sources; incremental builds do not help a cold CI
+run, which has no prior build information. The packet provenance records both
+old-space settings. The hosted run on both variants remains the qualification
+evidence, including the bundle phase under the same limit.
+
 ### Activation and rollback
 
 Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an
