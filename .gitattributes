@@ -1,3 +1,4 @@
 tools/hayden-bundle/src/hayden_bundle/data/download-contract.patch text eol=lf whitespace=-blank-at-eol
 tools/optional-reference-node/candidate/frontend-v1.61.13.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+tools/optional-reference-node/candidate/frontend-v1.61.13-declarations.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 tools/optional-reference-node/candidate/COPYING text eol=lf

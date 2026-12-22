@@ -160,3 +160,53 @@ def test_valid_gzip_descriptor_cannot_replace_tested_layer_output(image_pair) ->
     with pytest.raises(ValueError, match="does not produce the tested config diff ID"):
         delta.seal(layout, packet, stock, config, scope)
     assert not packet.exists()
+
+
+def scope_fields(scope: "delta.Scope") -> dict[str, object]:
+    return json.loads(scope.model_dump_json())
+
+
+@pytest.mark.parametrize("field", ["run_id", "attempt", "byte_limit"])
+def test_scope_numbers_must_be_json_integers_not_strings(image_pair, field: str) -> None:
+    *_, scope = image_pair
+    fields = scope_fields(scope) | {field: str(scope_fields(scope)[field])}
+    with pytest.raises(ValidationError, match="valid integer"):
+        delta.Scope.model_validate_json(json_bytes(fields))
+
+
+def test_unknown_scope_and_receipt_fields_are_rejected(image_pair) -> None:
+    layout, packet, stock, config, scope = image_pair
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        delta.Scope.model_validate_json(json_bytes(scope_fields(scope) | {"unreviewed": True}))
+
+    sealed = delta.seal(layout, packet, stock, config, scope)
+    receipt_path = packet / "receipt.json"
+    receipt_path.write_bytes(json_bytes(json.loads(sealed.model_dump_json()) | {"unreviewed": True}))
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        delta.verify(packet, stock, config, scope, delta.sha256(receipt_path.read_bytes()))
+
+
+def test_unknown_manifest_field_is_rejected_before_sealing(image_pair) -> None:
+    layout, packet, stock, config, scope = image_pair
+    blobs = layout / "blobs" / "sha256"
+    index = json.loads((layout / "index.json").read_bytes())
+    path = blobs / index["manifests"][0]["digest"].removeprefix("sha256:")
+    raw = json_bytes(json.loads(path.read_bytes()) | {"subject": {"digest": "sha256:" + "0" * 64}})
+    replaced = descriptor(raw, delta.MANIFEST_MEDIA)
+    (blobs / replaced["digest"].removeprefix("sha256:")).write_bytes(raw)
+    index["manifests"][0].update(replaced)
+    (layout / "index.json").write_bytes(json_bytes(index))
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        delta.seal(layout, packet, stock, config, scope)
+    assert not packet.exists()
+
+
+def test_admitted_byte_limit_is_capped_at_64_mebibytes(image_pair) -> None:
+    *_, scope = image_pair
+    ceiling = 64 * 1024 * 1024
+    fields = scope_fields(scope)
+    assert delta.Scope.model_validate_json(json_bytes(fields | {"byte_limit": ceiling})).byte_limit == ceiling
+    with pytest.raises(ValidationError, match="less than or equal to 67108864"):
+        delta.Scope.model_validate_json(json_bytes(fields | {"byte_limit": ceiling + 1}))
+    with pytest.raises(ValidationError, match="greater than 0"):
+        delta.Scope.model_validate_json(json_bytes(fields | {"byte_limit": 0}))

@@ -10,6 +10,8 @@
 
 - Pull the stock carrier in the last step of the App Mode preparation action, after the frontend build, so a run that fails earlier no longer transfers the carrier (about 12 GiB of registry egress per matrix job).
 
+- Read the revision label of an existing immutable tag from registry metadata instead of pulling the image in the publish workflow, and require every remaining `docker pull` in a workflow to declare why it needs the layers. A resumed publish no longer transfers the whole image (about 11 GiB of registry egress).
+
 - Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin. Run the protected-mask predicate against each locally built PR image.
 
 - Avoid redundant DNS lookups when the origin middleware has already normalized a request to equal host and origin authorities. Both images verify the existing origin decisions during the build.
@@ -18,6 +20,9 @@
 - Include ComfyUI-Manager 3.39.2 dependencies in both images and verify they load when imported by a mounted custom node.
 
 ### Features
+
+- Preserve the 6 GiB App Mode sandbox and record the full frontend typecheck requirement for both release variants.
+- Give the App Mode application typecheck 5.5 GiB of V8 old space inside the unchanged 6 GiB sandbox. The full application program exceeded the previous 4 GiB limit in both release variants; the measurements are in the packaging ADR.
 
 - Package the native optional reference and protected mask nodes with the reviewed App Mode frontend in both release images. Set `COMFYUI_APP_MODE_ENABLED=true` to activate the package. Native CPU and Chromium results identify each image before publication.
 - ComfyUI v0.47.0 introduced the native Depth Anything 3 and Qwen Image 2.1 nodes to these images. CPU startup checks continue to verify their registered schemas on v0.48.0 without loading model weights.

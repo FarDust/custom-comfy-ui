@@ -220,6 +220,42 @@ and Qwen in `diffusion_models/`, `text_encoders/`, `vae/`, and optionally `model
 The image declares node support while leaving weight choice, licensing, storage,
 and GPU admission to the consuming installation.
 
+## Registry egress
+
+Artifact Registry bills internet egress for every layer a CI runner pulls, and a
+ComfyUI image is more than 10 GiB. December 2026 spend showed that pulls made only
+to read metadata, or to run work that fails early, dominate the registry bill.
+
+Decision: workflows read image metadata (the `org.opencontainers.image.revision`
+label of an existing immutable tag) with `scripts/image_revision.py`, which runs
+`docker buildx imagetools inspect` and transfers the manifest and config blob only.
+A pull stays for steps that run the image or build `FROM` it, and each such step is
+declared with its reason in `tests/test_registry_egress_guard.py` (workflow steps)
+or in its script allowlist (the protected-mask verifier pulls inside Python), so a
+new pull needs a reviewed reason. `tests/workflow_pull_scan.py` finds pulls by
+parsing the workflow YAML and tokenizing each script (chained commands, `sudo`,
+`compose pull`, containers started without `--pull never`, `--pull` build flags,
+`build-push-action` `pull: true`); mutation cases in the test prove each spelling fails.
+The metadata reader was checked against three real registry images: a single
+manifest, a multi-arch index, and an image without the label (explicit named error).
+
+Alternatives: pulling and then reading the label locally (rejected: transfers all
+layers); `skopeo` or `crane` (rejected: an extra tool to install when buildx is
+already on the runner); the Artifact Registry REST API (rejected: credential
+plumbing for a value the registry client already reads).
+
+Consequences: resuming an immutable tag costs kilobytes instead of the image size.
+Verification: `tests/test_registry_egress_guard.py` covers single-image and index
+results, a missing label, unreadable metadata, timeouts and digest-only references.
+
+The qualified App Mode publisher keeps the same no-layer-read requirement
+with a stronger resume check. It compares existing immutable aliases with
+the independently approved manifest digest, whose verified config already
+binds the revision. It reads only manifests and blob descriptors for resume
+and rechecks every alias before reporting completion. The registry-identity
+job uses the verified same-run approval and cannot run the repository's metadata
+reader. See [the App Mode qualification ADR](comfyui_optional_reference_packaging_adr.md).
+
 ## Core 0.48.0 qualification
 
 Both variants use the [upstream v0.48.0 release](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.48.0), which also pins Manager 4.6, Frontend 1.61.13, Comfy AIMDO 0.6.2, and Comfy Kitchen 0.2.43. The PyPI releases publish Linux x86-64 wheels usable on Python 3.12 for both native packages. Core does not request the optional CUDA 13 cuBLAS extra. The image checks installed versions after resolution and retains the existing PyTorch CUDA 12.8 pins. Manager 4.6 includes fixes to keep installed Torch builds when managing node packs. The build still uses the paired upstream requirement, with no install or update hook added.
