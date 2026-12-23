@@ -190,7 +190,7 @@ PULL_ALLOWLIST = {
     ("app-mode-docker-probe/action.yml", "Qualify Docker startup with the exact pinned toolchain"):
         "runs the pinned toolchain to verify the builder can start the preparation container",
     ("app-mode-prepare/action.yml", "Prepare the approved public runner and toolchain"):
-        "runs the pinned toolchain and builds the release candidate FROM the stock carrier",
+        "runs the pinned toolchain that builds the frontend",
     ("app-mode-prepare/action.yml", "Load the verified stock carrier and measure capacity"):
         "loads the stock carrier last, after the frontend build, so earlier failures transfer no layers",
 }

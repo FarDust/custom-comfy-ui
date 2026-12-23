@@ -83,7 +83,7 @@ runs:
         [[ "$(id -u)" != 0 ]]
         # The stock carrier (more than 10 GiB, billed as registry egress) is pulled by the
         # last step of this action, after the frontend build that fails most often.
-        # As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
+        # As decided in docs/adr/comfyui_optional_reference_packaging_adr.md (Registry egress ordering)
         timeout 240 docker pull --platform linux/amd64 "$toolchain"
         docker image inspect "$toolchain" | jq -e --arg ref "$toolchain" \
           'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
@@ -893,7 +893,7 @@ runs:
         set -euo pipefail
         # Last on purpose: the carrier pull is billed registry egress, so every cheaper
         # check and the frontend build that can fail run before it.
-        # As decided in docs/adr/comfyui_python312_cuda128_image_adr.md
+        # As decided in docs/adr/comfyui_optional_reference_packaging_adr.md (Registry egress ordering)
         work="$APP_QA_WORK"
         export DOCKER_CONFIG="$work/toolchain-docker"
         stock="${CARRIER_INPUT:-${CARRIER:-}}"

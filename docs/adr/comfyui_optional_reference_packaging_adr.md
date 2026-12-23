@@ -468,10 +468,12 @@ evidence, including the bundle phase under the same limit.
 
 ### Registry egress ordering
 
-Context: December 2026 showed ten consecutive pull-request runs that each pulled
-the stock carrier (more than 10 GiB per matrix job, billed as registry egress)
-and then failed in the frontend typecheck, which does not need the carrier.
-About 98 GiB of egress on one day matched four such runs of two jobs each.
+Context: ten consecutive pull-request runs failed on 14 and 15 December 2026
+before anything used the stock carrier (more than 10 GiB per matrix job, billed
+as registry egress). Nine of them had already pulled it in both matrix jobs:
+seven failed in the frontend typecheck, one in the metadata handoff and one in
+the frontend build. The tenth stopped on a probe timeout before any carrier pull.
+About 98 GiB of egress on 14 December matched four such runs of two jobs each.
 
 Decision: `app-mode-prepare` pulls the carrier in its last step, after the
 toolchain, the frontend build and the packet assembly, and measures capacity

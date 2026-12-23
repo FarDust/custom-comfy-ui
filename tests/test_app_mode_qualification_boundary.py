@@ -45,7 +45,16 @@ def test_prepare_capacity_is_measured_after_both_exact_images() -> None:
     assert names.index("Assemble and fingerprint the verified packet") < names.index(carrier_step)
     carrier = run_step("app-mode-prepare", carrier_step)
     assert carrier.index('docker pull --platform linux/amd64 "$stock"') < carrier.index("df -B1")
-    assert "root_free >=" in carrier and "work_free >=" in carrier
+    floor = "45 * 1024 * 1024 * 1024"
+    assert f"root_free >= {floor} && work_free >= {floor}" in carrier
+    # The reference is checked before the billed pull, and the digest of both images after it.
+    pull = carrier.index('docker pull --platform linux/amd64 "$stock"')
+    reference = r'[[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]'
+    assert carrier.index(reference) < pull
+    assert reference in toolchain
+    assert pull < carrier.index('for ref in "$stock" "$toolchain"; do') < carrier.index(
+        "(.[0].RepoDigests | index($ref) != null)"
+    ) < carrier.index("df -B1")
     assert commands.index("probe_start detached") < commands.index("probe_start attached")
     assert "$GITHUB_ENV" not in commands
     assert "deadline=$(( SECONDS + 210 ))" in commands
