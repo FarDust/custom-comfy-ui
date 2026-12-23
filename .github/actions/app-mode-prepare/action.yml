@@ -81,23 +81,14 @@ runs:
         [[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]
         toolchain=mcr.microsoft.com/playwright@sha256:bc6ab0d6d44ff4826e4cb8c1e6d801e185bfc42bb0753f8e2a30efc70db054c7
         [[ "$(id -u)" != 0 ]]
-        timeout 240 docker pull --platform linux/amd64 "$stock"
+        # The stock carrier (more than 10 GiB, billed as registry egress) is pulled by the
+        # last step of this action, after the frontend build that fails most often.
+        # As decided in docs/adr/comfyui_optional_reference_packaging_adr.md (Registry egress ordering)
         timeout 240 docker pull --platform linux/amd64 "$toolchain"
-        for ref in "$stock" "$toolchain"; do
-          docker image inspect "$ref" | jq -e --arg ref "$ref" \
-            'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
-             (.[0].RepoDigests | index($ref) != null)' >/dev/null
-        done
+        docker image inspect "$toolchain" | jq -e --arg ref "$toolchain" \
+          'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
+           (.[0].RepoDigests | index($ref) != null)' >/dev/null
         docker image inspect "$toolchain" | jq -e '(.[0].Config.Volumes // {}) == {}' >/dev/null
-        root="$(docker info --format '{{.DockerRootDir}}')"
-        [[ "$root" == /* && -d "$root" ]]
-        root_free="$(df -B1 --output=avail "$root" | tail -1)"
-        work_free="$(df -B1 --output=avail "$work" | tail -1)"
-        [[ "$root_free" =~ ^[[:space:]]*[0-9]+$ && "$work_free" =~ ^[[:space:]]*[0-9]+$ ]]
-        printf 'Post-carrier/toolchain pull free bytes: Docker=%s scratch=%s\n' "$root_free" "$work_free"
-        (( root_free >= 45 * 1024 * 1024 * 1024 && work_free >= 45 * 1024 * 1024 * 1024 )) || {
-          echo 'Insufficient runner storage after loading both exact immutable images' >&2; exit 1;
-        }
         printf 'APP_QA_TOOLCHAIN_IMAGE=%s\n' "$toolchain" >> "$GITHUB_ENV"
         curl --fail --silent --show-error --proto '=https' --max-time 180 \
           --output "$work/toolchain/node.tar.xz" https://nodejs.org/dist/v26.8.2/node-v26.8.2-linux-x64.tar.xz
@@ -893,3 +884,33 @@ runs:
           test ! -e "$scratch"
         done
         printf 'packet=%s\nfrontend_manifest=%s\n' "$packet" "$manifest" >> "$GITHUB_OUTPUT"
+
+    - name: Load the verified stock carrier and measure capacity
+      shell: bash
+      env:
+        CARRIER_INPUT: ${{ inputs.carrier }}
+      run: |
+        set -euo pipefail
+        # Last on purpose: the carrier pull is billed registry egress, so every cheaper
+        # check and the frontend build that can fail run before it.
+        # As decided in docs/adr/comfyui_optional_reference_packaging_adr.md (Registry egress ordering)
+        work="$APP_QA_WORK"
+        export DOCKER_CONFIG="$work/toolchain-docker"
+        stock="${CARRIER_INPUT:-${CARRIER:-}}"
+        [[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]
+        toolchain="$APP_QA_TOOLCHAIN_IMAGE"
+        timeout 240 docker pull --platform linux/amd64 "$stock"
+        for ref in "$stock" "$toolchain"; do
+          docker image inspect "$ref" | jq -e --arg ref "$ref" \
+            'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
+             (.[0].RepoDigests | index($ref) != null)' >/dev/null
+        done
+        root="$(docker info --format '{{.DockerRootDir}}')"
+        [[ "$root" == /* && -d "$root" ]]
+        root_free="$(df -B1 --output=avail "$root" | tail -1)"
+        work_free="$(df -B1 --output=avail "$work" | tail -1)"
+        [[ "$root_free" =~ ^[[:space:]]*[0-9]+$ && "$work_free" =~ ^[[:space:]]*[0-9]+$ ]]
+        printf 'Post-carrier/toolchain pull free bytes: Docker=%s scratch=%s\n' "$root_free" "$work_free"
+        (( root_free >= 45 * 1024 * 1024 * 1024 && work_free >= 45 * 1024 * 1024 * 1024 )) || {
+          echo 'Insufficient runner storage after loading both exact immutable images' >&2; exit 1;
+        }

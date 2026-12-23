@@ -8,6 +8,8 @@
 
 ### Container fixes
 
+- Pull the stock carrier in the last step of the App Mode preparation action, after the frontend build, so a run that fails earlier no longer transfers the carrier (about 12 GiB of registry egress per matrix job).
+
 - Read the revision label of an existing immutable tag from registry metadata instead of pulling the image in the publish workflow, and require every remaining `docker pull` in a workflow to declare why it needs the layers. A resumed publish no longer transfers the whole image (about 11 GiB of registry egress).
 
 - Advance both images to ComfyUI v0.48.0 and its paired Manager 4.6. Keep the Python 3.12, PyTorch CUDA 12.8, and mounted addon contracts, and rebase the cache-signature and origin patches on the new core pin. Run the protected-mask predicate against each locally built PR image.
