@@ -5,7 +5,7 @@
 ### Saved outputs
 
 - Require an approved dedicated POSIX mount and an initialized catalog before enabling Saved outputs. Add explicit initialization, legacy migration with version-preserving rollback snapshots, checked SQLite backup and digest-bound restore without replacing an existing catalog.
-- `tools/output-gallery` 0.2.1: accept and lock Pillow 13.0.0. Thumbnails of images with an alpha channel now use the same downsampling as opaque images, so newly generated ones differ slightly from those made with Pillow 12.
+- `tools/output-gallery` 0.2.1: accept and lock Pillow 13.0.0. Thumbnails of images with an alpha channel now use the same downsampling as opaque images, so newly generated ones differ slightly from those made with Pillow 12. The gallery lock sets the Pillow version for the whole ComfyUI runtime, so stock images built from this source move to Pillow 13. The image jobs, branch publishing and signed-tag releases need a new signed stock carrier first; see the gallery ADR.
 
 ### Dependencies
 

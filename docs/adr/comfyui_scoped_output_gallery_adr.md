@@ -62,7 +62,14 @@ The existing contract jobs run the gallery tests. The existing image jobs keep t
 
 Accept Pillow `>=12,<14` and lock 13.0.0. The [13.0.0 release notes](https://pillow.readthedocs.io/en/stable/releasenotes/13.0.0.html) remove no API that the gallery uses, so the import code stays unchanged. The `reducing_gap` step of `thumbnail()` now also applies to images with an alpha channel. New thumbnails of those images differ slightly from thumbnails stored with Pillow 12. Stored thumbnails stay valid and need no migration. [Thumbnail tests](../../tools/output-gallery/tests/test_thumbnails.py) cover this path, transparency and EXIF orientation.
 
-The [stock carrier check](../../.github/actions/app-mode-carrier/action.yml) requires `tools/output-gallery` to match the signed stock release. This change differs from v1.8.0, so image jobs stop at that check until a new stock carrier with Pillow 13 is qualified, signed and pinned, as the [packaging ADR](comfyui_optional_reference_packaging_adr.md) requires. Images built from the v1.8.0 carrier keep Pillow 12.
+The [stock carrier check](../../.github/actions/app-mode-carrier/action.yml) requires `tools/output-gallery` to match the signed stock release. This change differs from v1.8.0, so the check fails for both image variants until a new stock carrier with Pillow 13 is qualified, signed and pinned, as the [packaging ADR](comfyui_optional_reference_packaging_adr.md) requires. The check runs in the pull-request image jobs and in the [reusable build](../../.github/workflows/reusable-build.yml), so branch publishing and signed-tag releases stop too. Pin the new carrier before or together with this change. Images built from the v1.8.0 carrier keep Pillow 12.
+
+The gallery lock also constrains the single dependency install of both Dockerfiles. A new stock image therefore moves the whole ComfyUI runtime to Pillow 13: ComfyUI core and its image nodes, torchvision, diffusers, scikit-image, imageio and mounted custom nodes. The gallery tests do not cover those users. The carrier qualification must check at least these changes from the release notes:
+
+- Saving a 32-bit `I` mode image as PNG raises `OSError`. Pillow 12 clipped the values to 16 bits. Convert to `I;16` first.
+- `resize()` applies `reducing_gap` to RGBA and LA images.
+- `ImageOps.pad()` and `ImageOps.expand()` keep the source `transparency` value.
+- Filters and conversions of 16-bit images keep the full value range.
 
 ## Verification
 
