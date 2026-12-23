@@ -6,6 +6,10 @@
 
 - Require an approved dedicated POSIX mount and an initialized catalog before enabling Saved outputs. Add explicit initialization, legacy migration with version-preserving rollback snapshots, checked SQLite backup and digest-bound restore without replacing an existing catalog.
 
+### Dependencies
+
+- Update the release tooling lockfile (handlebars 4.7.10, js-yaml 4.3.3, lodash and lodash-es 4.18.1) and drop the `@semantic-release/git` entries that `package.json` no longer declares.
+
 ### Container fixes
 
 - Read the revision label of an existing immutable tag from registry metadata instead of pulling the image in the publish workflow, and require every remaining `docker pull` in a workflow to declare why it needs the layers. A resumed publish no longer transfers the whole image (about 11 GiB of registry egress).
