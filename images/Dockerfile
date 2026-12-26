@@ -93,6 +93,7 @@ WORKDIR ${ROOT}
 
 COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml
 COPY tools/output-gallery/comfy_extension/__init__.py ${ROOT}/custom_nodes/comfy_output_gallery/__init__.py
+COPY tools/private-region-worker/src/comfy_private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/
 COPY --from=output-gallery-assets / ${ROOT}/custom_nodes/comfy_output_gallery/web/
 
 ENV COMFY_OUTPUT_GALLERY_ENABLED=false \

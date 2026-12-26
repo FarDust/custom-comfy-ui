@@ -23,3 +23,5 @@
 | Local optional-reference App Mode image | [ADR: Package the optional-reference App Mode candidate](adr/comfyui_optional_reference_packaging_adr.md) | [Candidate overlay](../tools/optional-reference-node/candidate/Dockerfile) | [Qualification steps](adr/comfyui_optional_reference_packaging_adr.md#verification-and-release-boundary) |
 | Running the workflow from the command line | [inpaint-run README](../tools/inpaint-run/README.md) | [package](../tools/inpaint-run/src/inpaint_run) | [tests](../tools/inpaint-run/tests) |
 | ComfyUI queue ownership and optional host diagnostics | [ADR: ComfyUI queue and diagnostics](adr/comfyui_commit_admission_adr.md) | [submission](../tools/inpaint-run/src/inpaint_run/application/run.py), [host probe](../tools/inpaint-run/src/inpaint_run/adapters/host_probe.py) | [tests](../tools/inpaint-run/tests/test_cli.py) |
+
+- [Private CPU automatic-region worker](adr/private_region_worker_adr.md) — private Stage A native queue and mask custody.

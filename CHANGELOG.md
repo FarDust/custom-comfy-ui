@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Private region worker 0.1.0
+
+- Add the optional CPU region worker adapter with verified input and mask provenance, native queue submission, durable dispatch recovery, and targeted cancellation. See docs/adr/private_region_worker_adr.md.
+
 ### Inpaint run 0.3.0
 
 - Fix: ComfyUI owns queue admission for all `inpaint-run` submissions. The CLI uploads and submits independently of Windows memory or free-space readings and diagnostic configuration. Actual server failures and workflow validation retain their existing errors.
