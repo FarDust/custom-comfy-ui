@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from inpaint_run.domain import admission, preflight, workflow
+from inpaint_run.domain import preflight, workflow
 from inpaint_run.domain.errors import ExecutionError, ServerError
 from inpaint_run.domain.history import HistoryEntry, HistoryStatus
 from inpaint_run.domain.ports import ComfyPort
@@ -82,14 +82,11 @@ def run(
     *,
     timeout_s: float,
     poll_s: float,
-    probe: admission.HostProbe,
-    policy: admission.AdmissionPolicy,
     sleep: Callable[[float], None] = time.sleep,
     token: Callable[[], str] = _new_token,
 ) -> RunResult:
-    # Admit before any server call: a refused job touches neither ComfyUI nor the volume.
-    # As decided in docs/adr/comfyui_commit_admission_adr.md.
-    admission.admit(probe, policy)
+    # ComfyUI owns queue admission; only validate the workflow before uploading.
+    # Host diagnostics are independent (docs/adr/comfyui_commit_admission_adr.md).
     preflight.check(graph, client.object_info())
     # Per-run names: ComfyUI's input folder is shared and uploads overwrite.
     run_token = token()

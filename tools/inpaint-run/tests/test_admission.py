@@ -21,7 +21,7 @@ def test_refuses_below_commit_headroom_with_live_reading_and_stamp(policy, FakeP
         admission.admit(FakeProbe(reading(virtual_gib=7.2)), policy)
     text = str(info.value)
     assert "2026-12-22T12:00:05Z" in text and "7.20 GiB < 12.00 GiB" in text
-    assert "Nothing was submitted" in text
+    assert "This diagnostic makes no server request" in text
 
 
 def test_refuses_below_volume_free(policy, FakeProbe, reading):

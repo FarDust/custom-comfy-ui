@@ -1,8 +1,7 @@
-"""Admit a ComfyUI job only while the host has commit headroom and free space on the volume.
+"""Explicit host diagnostics, independent of ComfyUI queue submission.
 
-Model loads (SAM3, SDXL) are charged as VM commit on gabriel-pc, which grows the pagefile and
-the WSL swap file on the same volume. The decision rests on two measured values against one
-budget; as decided in docs/adr/comfyui_commit_admission_adr.md.
+The existing `admit` command compares readings with diagnostic thresholds.
+See docs/adr/comfyui_commit_admission_adr.md.
 """
 
 from __future__ import annotations
@@ -62,14 +61,13 @@ def breaches(reading: HostReading, policy: AdmissionPolicy) -> list[str]:
 
 
 def admit(probe: HostProbe, policy: AdmissionPolicy) -> HostReading:
-    """Return the admitting reading, or raise with the live values and a UTC stamp."""
+    """Compare readings for the explicit diagnostic, retaining its existing exit contract."""
     reading = probe.read(policy.volume)
     found = breaches(reading, policy)
     if found:
         raise AdmissionRefusedError(
-            f"admission refused at {reading.stamp}: "
+            f"below diagnostic thresholds at {reading.stamp}: "
             + "; ".join(found)
-            + ". Nothing was submitted. Retry when the host recovers; the model load would "
-            "grow the pagefile and the WSL swap file on that volume."
+            + ". This diagnostic makes no server request; ComfyUI owns queue admission."
         )
     return reading

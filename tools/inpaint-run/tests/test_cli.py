@@ -11,13 +11,14 @@ from typer.testing import CliRunner
 from inpaint_run.adapters.http_client import HttpComfyClient
 from inpaint_run.cli import main
 from inpaint_run.domain import workflow
+from inpaint_run.domain.errors import AdmissionSourceError
 
 BASE = "http://comfy.test"
 
 
 @pytest.fixture(autouse=True)
-def _admitting_host(monkeypatch, ok_probe):
-    """CLI tests never read the real host; admission tests replace this probe."""
+def _diagnostic_host(monkeypatch, ok_probe):
+    """Explicit diagnostic tests never read the real host."""
     monkeypatch.setattr(main, "WindowsHostProbe", lambda: ok_probe)
 
 
@@ -152,7 +153,8 @@ def test_cli_admit_ok_prints_reading(monkeypatch, tmp_path, FakeProbe, reading):
     monkeypatch.chdir(tmp_path)
     _probe(monkeypatch, FakeProbe(reading()))
     result = CliRunner().invoke(main.app, ["admit"])
-    assert result.exit_code == 0 and "admitted at 2026-12-22T12:00:05Z" in result.stdout
+    assert result.exit_code == 0
+    assert "within diagnostic thresholds at 2026-12-22T12:00:05Z" in result.stdout
 
 
 def test_cli_admit_needs_no_comfyui_url(monkeypatch, tmp_path, FakeProbe, reading):
@@ -160,12 +162,10 @@ def test_cli_admit_needs_no_comfyui_url(monkeypatch, tmp_path, FakeProbe, readin
     monkeypatch.chdir(tmp_path)
     _probe(monkeypatch, FakeProbe(reading()))
     result = CliRunner().invoke(main.app, ["admit"])
-    assert result.exit_code == 0 and "admitted at" in result.stdout
+    assert result.exit_code == 0 and "within diagnostic thresholds at" in result.stdout
 
 
 def test_cli_admit_unreadable_source_exits_1(monkeypatch, tmp_path, FakeProbe):
-    from inpaint_run.domain.errors import AdmissionSourceError
-
     monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
     monkeypatch.chdir(tmp_path)
     _probe(monkeypatch, FakeProbe(error=AdmissionSourceError("WMI down")))
@@ -173,13 +173,46 @@ def test_cli_admit_unreadable_source_exits_1(monkeypatch, tmp_path, FakeProbe):
     assert result.exit_code == 1 and "WMI down" in result.output
 
 
-def test_cli_run_refused_exits_3_before_any_request(monkeypatch, tmp_path, FakeProbe, reading):
+@pytest.mark.parametrize("condition", ["low-commit", "low-volume", "unreadable", "bad-config"])
+def test_cli_run_uses_comfyui_queue_independent_of_host_diagnostics(
+    monkeypatch, tmp_path, FakeProbe, reading, graph, make_object_info, condition
+):
     monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "a.png").write_bytes(b"x")
-    (tmp_path / "m.png").write_bytes(b"y")
-    seen = []
-    use_transport(monkeypatch, lambda request: seen.append(request) or httpx.Response(500))
-    _probe(monkeypatch, FakeProbe(reading(volume_gib=0.4)))
-    result = CliRunner().invoke(main.app, ["run", "a.png", "m.png", "-p", "scarf"])
-    assert result.exit_code == 3 and "admission refused" in result.output and seen == []
+    if condition == "low-commit":
+        probe = FakeProbe(reading(virtual_gib=5.0))
+    elif condition == "low-volume":
+        probe = FakeProbe(reading(volume_gib=0.4))
+    else:
+        probe = FakeProbe(error=AdmissionSourceError("WMI down"))
+    if condition == "bad-config":
+        monkeypatch.setenv("INPAINT_ADMISSION_MIN_FREE_VIRTUAL_GIB", "bad")
+    constructed = []
+    monkeypatch.setattr(main, "WindowsHostProbe", lambda: constructed.append(True) or probe)
+    handler, seen = _server(graph, make_object_info(), _done, b"PNG")
+    use_transport(monkeypatch, handler)
+    result = CliRunner().invoke(main.app, _args(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert "prompt" in seen and (tmp_path / "out.png").read_bytes() == b"PNG"
+    assert constructed == [] and probe.calls == 0
+
+
+def test_cli_run_reports_actual_server_queue_rejection(
+    monkeypatch, tmp_path, graph, make_object_info
+):
+    monkeypatch.setenv("INPAINT_COMFYUI_URL", BASE)
+    monkeypatch.chdir(tmp_path)
+    handler, _ = _server(graph, make_object_info(), _done, b"PNG")
+    calls = []
+
+    def rejecting_queue(request):
+        calls.append(request.url.path)
+        if request.url.path == "/prompt":
+            return httpx.Response(503, text="queue unavailable")
+        return handler(request)
+
+    use_transport(monkeypatch, rejecting_queue)
+    result = CliRunner().invoke(main.app, _args(tmp_path))
+    assert result.exit_code == 1 and "POST /prompt returned 503: queue unavailable" in result.output
+    assert calls == ["/object_info", "/upload/image", "/upload/image", "/prompt"]
+    assert not (tmp_path / "out.png").exists()
