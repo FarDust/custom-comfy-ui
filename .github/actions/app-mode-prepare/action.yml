@@ -868,6 +868,18 @@ runs:
         cp tools/optional-reference-node/candidate/COPYING "$packet/frontend/COPYING"
         cp tools/optional-reference-node/comfy_extension/__init__.py "$packet/nodes/optional_reference.py"
         cp tools/protected-mask-node/comfy_extension/__init__.py "$packet/nodes/protected_mask.py"
+        worker="$packet/nodes/private_region_worker"
+        mkdir "$worker"
+        git archive --format=tar HEAD:tools/private-region-worker/src/comfy_private_region_worker | tar -xf - -C "$worker"
+        test -f "$worker/__init__.py"
+        test -z "$(find "$worker" -type l -print -quit)"
+        worker_manifest="$(mktemp "$packet/.worker-checksums.XXXXXXXX")"
+        (
+          cd "$worker"
+          find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$worker_manifest"
+          mv "$worker_manifest" SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+        )
         jq -n --arg commit "$FRONTEND_COMMIT" --arg tree "$FRONTEND_TREE" \
           --arg patch "$FRONTEND_PATCH_SHA" --arg declaration_patch "$FRONTEND_DECLARATION_PATCH_SHA" \
           --arg lock "$FRONTEND_LOCK_BLOB" --arg workspace "$FRONTEND_WORKSPACE_BLOB" --arg ffmpeg "$FRONTEND_FFMPEG_SHA" \

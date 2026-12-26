@@ -106,6 +106,8 @@ ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860", "--enable-m
 FROM scratch AS app-mode-packet
 FROM stock AS app-mode-enabled
 
+COPY --from=app-mode-packet /nodes/private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/
+RUN --network=none cd "$ROOT/custom_nodes/fardust_private_region_worker" && sha256sum --strict -c SHA256SUMS
 ENV COMFYUI_APP_MODE_ENABLED=false
 ARG FRONTEND_MANIFEST_SHA256
 LABEL io.fardust.comfyui.frontend-base="bbd4f88a9dd8e0f91d7b027d3f44b578b170e560" \
