@@ -42,14 +42,32 @@ class DispatchJournal:
     def _path(self, job: WorkerGraph) -> Path:
         return self.root / f"{job.worker_id}.json"
 
+    def _cancel_path(self, job: WorkerGraph) -> Path:
+        return self.root / f"{job.worker_id}.cancel.json"
+
     def _receipt(self, job: WorkerGraph) -> bytes:
         return stable_json(
             {"worker_id": job.worker_id, "source_sha256": job.source_sha256, "graph_sha256": job.fingerprint}
         )
 
     def prior(self, job: WorkerGraph) -> bool:
+        return self._matches(self._path(job), job)
+
+    def cancellation_requested(self, job: WorkerGraph) -> bool:
+        if not self._matches(self._cancel_path(job), job):
+            return False
+        if not self.prior(job):
+            raise RegionWorkerError("REGION_WORKER_ID_CONFLICT", "cancellation intent has no durable dispatch receipt")
+        return True
+
+    def request_cancellation(self, job: WorkerGraph) -> None:
+        if not self.prior(job):
+            raise RegionWorkerError("REGION_WORKER_ID_CONFLICT", "cannot cancel an unreserved worker intent")
+        self._publish(self._cancel_path(job), job)
+
+    def _matches(self, path: Path, job: WorkerGraph) -> bool:
         try:
-            value = self._path(job).read_bytes()
+            value = path.read_bytes()
         except FileNotFoundError:
             return False
         if value != self._receipt(job):
@@ -57,11 +75,14 @@ class DispatchJournal:
         return True
 
     def reserve(self, job: WorkerGraph) -> bool:
+        return self._publish(self._path(job), job)
+
+    def _publish(self, path: Path, job: WorkerGraph) -> bool:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            fd = os.open(self._path(job), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            self.prior(job)
+            self._matches(path, job)
             return False
         with os.fdopen(fd, "wb") as stream:
             stream.write(self._receipt(job))
@@ -77,28 +98,43 @@ class DispatchJournal:
         return True
 
 
-def _binary_mask(data: bytes, canvas: tuple[int, int]) -> Image.Image:
+def _binary_mask(
+    data: bytes, canvas: tuple[int, int], *, role: str, require_nonempty: bool | None = None
+) -> Image.Image:
     try:
         with Image.open(io.BytesIO(data)) as decoded:
             if decoded.format != "PNG" or decoded.size != canvas or getattr(decoded, "n_frames", 1) != 1:
-                raise ValueError("invalid mask canvas or format")
+                raise RegionWorkerError("REGION_WORKER_OUTPUT", f"{role} mask format, canvas or frame count differs")
             rgba = decoded.convert("RGBA")
             red, green, blue, alpha = rgba.split()
             histogram = red.histogram()
             if (
                 sum(histogram[1:255])
-                or not histogram[255]
                 or green.tobytes() != red.tobytes()
                 or blue.tobytes() != red.tobytes()
                 or alpha.getextrema() != (255, 255)
             ):
-                raise ValueError("mask is not nonempty opaque binary")
+                raise RegionWorkerError("REGION_WORKER_OUTPUT", f"{role} mask is not opaque binary")
+            if require_nonempty is not None and bool(histogram[255]) != require_nonempty:
+                raise RegionWorkerError(
+                    "REGION_WORKER_OUTPUT", f"{role} mask emptiness contradicts native region status"
+                )
             return red
     except (OSError, ValueError) as exc:
-        raise RegionWorkerError("REGION_WORKER_OUTPUT", "mask format, geometry or pixels invalid") from exc
+        raise RegionWorkerError("REGION_WORKER_OUTPUT", f"{role} mask could not be decoded") from exc
+
+
+def _edited_status(status: str) -> bool:
+    if status.startswith(("edited: region found for ", "edited after retry: region found with broader concept ")):
+        return True
+    if status.startswith("skipped: region not found for ") or status == "no region edit requested (expansion only)":
+        return False
+    raise RegionWorkerError("REGION_WORKER_OUTPUT", "native automatic region status is invalid")
 
 
 class RegionExecutor:
+    CANCEL_RECONCILE_SECONDS = 30
+
     def __init__(
         self,
         worker: WorkerPort,
@@ -127,11 +163,38 @@ class RegionExecutor:
             # if dispatch may have occurred, target only its exact worker UUID, even during initial recovery.
             try:
                 if self.journal.prior(job):
-                    state, _ = await asyncio.shield(self.worker.observe(job))
-                    await asyncio.shield(self.worker.cancel(job, state))
-            except (RegionWorkerError, asyncio.CancelledError) as cancel_error:
+                    self.journal.request_cancellation(job)
+                    await self._reconcile_cancellation(job)
+            except (RegionWorkerError, asyncio.CancelledError, OSError) as cancel_error:
                 raise interrupt from cancel_error
             raise
+
+    async def _reconcile_cancellation(self, job: WorkerGraph) -> tuple[str, dict[str, Any] | None]:
+        """The dispatch may become visible after a cancelled POST; retain and target its exact native identity."""
+        attempted: set[str] = set()
+        deadline = self.monotonic() + self.CANCEL_RECONCILE_SECONDS
+        try:
+            async with asyncio.timeout(self.CANCEL_RECONCILE_SECONDS):
+                while True:
+                    state, history = await self.worker.observe(job)
+                    if state in {"success", "failed"} or (state == "unknown" and attempted):
+                        return state, history
+                    if state in {"pending", "running"} and state not in attempted:
+                        await self.worker.cancel(job, state)
+                        attempted.add(state)
+                    if self.monotonic() >= deadline:
+                        break
+                    await self.pause(0.5)
+        except TimeoutError as exc:
+            raise RegionWorkerError("REGION_WORKER_CANCEL", "native cancellation remains unconfirmed") from exc
+        raise RegionWorkerError("REGION_WORKER_CANCEL", "native cancellation remains unconfirmed")
+
+    async def _cancelled_result(self, job: WorkerGraph) -> dict[str, Any]:
+        state, history = await self._reconcile_cancellation(job)
+        if state == "success" and history is not None:
+            # An explicit repeat may adopt a job that already completed before cancellation took effect.
+            return history
+        raise RegionWorkerError("REGION_WORKER_CANCEL", "cancelled worker intent has no reusable native result")
 
     async def _run(
         self, job: WorkerGraph, source: bytes, check_cancel: Callable[[], None], timeout_s: int
@@ -147,6 +210,8 @@ class RegionExecutor:
         except (OSError, ValueError) as exc:
             raise RegionWorkerError("REGION_WORKER_INPUT_CONFLICT", "canonical input is not one valid PNG") from exc
         prior = self.journal.prior(job)
+        if self.journal.cancellation_requested(job):
+            return await self._result(job, await self._cancelled_result(job), canvas, check_cancel)
         state, history = await self.worker.observe(job)
         check_cancel()
         if not prior:
@@ -155,11 +220,15 @@ class RegionExecutor:
             await self.worker.ensure_input(job, source)
             check_cancel()
             if self.journal.reserve(job):
+                if self.journal.cancellation_requested(job):
+                    return await self._result(job, await self._cancelled_result(job), canvas, check_cancel)
                 try:
                     await self.worker.submit(job)
                 except RegionWorkerError:
                     # A dispatched POST can already be accepted. Lookup only, never submit again.
                     state, history = await self.worker.observe(job)
+                    if self.journal.cancellation_requested(job):
+                        return await self._result(job, await self._cancelled_result(job), canvas, check_cancel)
                     if state == "unknown":
                         raise RegionWorkerError(
                             "REGION_WORKER_DISPATCH_UNKNOWN", "submitted worker intent is unconfirmed"
@@ -169,34 +238,49 @@ class RegionExecutor:
         if prior and state == "unknown":
             # Receipt exists but no native job: an interruption may have occurred after dispatch.
             state, history = await self.worker.observe(job)
+            if self.journal.cancellation_requested(job):
+                return await self._result(job, await self._cancelled_result(job), canvas, check_cancel)
             if state == "unknown":
                 raise RegionWorkerError(
                     "REGION_WORKER_DISPATCH_UNKNOWN", "durable worker intent has no visible native job"
                 )
         deadline = self.monotonic() + timeout_s
         while True:
+            if self.journal.cancellation_requested(job):
+                return await self._result(job, await self._cancelled_result(job), canvas, check_cancel)
             state, history = await self.worker.observe(job)
             check_cancel()
             if state == "failed":
                 raise RegionWorkerError("REGION_WORKER_EXECUTION", "native worker job failed")
             if state == "success" and history is not None:
-                masks, texts = await self.worker.artifacts(job, history)
-                check_cancel()
-                used = _binary_mask(masks["mask"], canvas)
-                protected = _binary_mask(masks["protected"], canvas)
-                if ImageChops.logical_and(used.convert("1"), protected.convert("1")).getbbox() is not None:
-                    raise RegionWorkerError("REGION_WORKER_OUTPUT", "mask intersects protected pixels")
-                return RegionResult(
-                    used,
-                    protected,
-                    texts["status"],
-                    texts["verdict"],
-                    texts["automatic_region_margin"],
-                    digest(masks["mask"]),
-                    digest(masks["protected"]),
-                )
+                return await self._result(job, history, canvas, check_cancel)
             if self.monotonic() >= deadline:
                 raise RegionWorkerError(
                     "REGION_WORKER_TIMEOUT", "native worker has not completed; intent retained for lookup"
                 )
             await self.pause(2)
+
+    async def _result(
+        self, job: WorkerGraph, history: dict[str, Any], canvas: tuple[int, int], check_cancel: Callable[[], None]
+    ) -> RegionResult:
+        masks, texts = await self.worker.artifacts(job, history)
+        check_cancel()
+        edited = _edited_status(texts["status"])
+        used = _binary_mask(masks["mask"], canvas, role="used", require_nonempty=edited)
+        protected = _binary_mask(
+            masks["protected"],
+            canvas,
+            role="protected",
+            require_nonempty=True if edited and job.protection_requested else None,
+        )
+        if ImageChops.logical_and(used.convert("1"), protected.convert("1")).getbbox() is not None:
+            raise RegionWorkerError("REGION_WORKER_OUTPUT", "mask intersects protected pixels")
+        return RegionResult(
+            used,
+            protected,
+            texts["status"],
+            texts["verdict"],
+            texts["automatic_region_margin"],
+            digest(masks["mask"]),
+            digest(masks["protected"]),
+        )

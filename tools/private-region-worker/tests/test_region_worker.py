@@ -21,31 +21,28 @@ def png(values: list[int], mode="L") -> bytes:
     return output.getvalue()
 
 
-def candidate(source: bytes, worker_id: str | None = None, prefix="original-prefix") -> WorkerGraph:
-    def node(kind: str, **inputs):
-        return {"class_type": kind, "inputs": inputs}
+def app_graph(prefix="original-prefix"):
+    raw = json.loads((Path(__file__).parent / "fixtures" / "app_native_stage_a.json").read_text())
+    graph = json.loads(raw["graph_json"])
+    loader = next(node for node in graph.values() if node["class_type"] == "LoadImage")
+    loader["inputs"]["image"] = "inpainter-launcher/photo.png"
+    graph["20"]["inputs"]["value"] = prefix
+    return graph, json.loads(raw["roles_json"])
 
-    graph = {
-        "image": node("LoadImage", image="inpainter-launcher/photo.png"),
-        "sam": node("CheckpointLoaderSimple", ckpt_name=SAM_MODEL),
-        "qwen": node("CLIPLoader", clip_name=QWEN_MODEL, type="qwen_image"),
-        "detect": node("SAM3_Detect", model=["sam", 0], image=["image", 0]),
-        "verify": node("TextGenerateV2", clip=["qwen", 0], max_length=8, thinking=False, sampling_mode="off"),
-        "mask": node("ComfySwitchNode", switch=["verify", 0], on_true=["detect", 0], on_false=["detect", 0]),
-        "prefix": node("PrimitiveString", value=prefix),
-        "used": node("SaveImage", images=["mask", 0], filename_prefix=["prefix", 0]),
-        "protected": node("SaveImage", images=["detect", 0], filename_prefix=["prefix", 0]),
-        "status": node("PreviewAny", source=["verify", 0]),
-        "verdict": node("PreviewAny", source=["verify", 0]),
-        "margin": node("PreviewAny", source=["detect", 0]),
-    }
-    roles = {
-        "used": "mask",
-        "protected": "protected",
-        "status": "status",
-        "verdict": "verdict",
-        "margin": "automatic_region_margin",
-    }
+
+def candidate(
+    source: bytes,
+    worker_id: str | None = None,
+    prefix="original-prefix",
+    *,
+    blank_protection=False,
+    attribute_intent=False,
+) -> WorkerGraph:
+    graph, roles = app_graph(prefix)
+    if blank_protection:
+        graph["7"]["inputs"]["value"] = ""
+    if attribute_intent:
+        graph["27"]["inputs"]["value"] = True
     return WorkerGraph.parse(
         json.dumps(graph), json.dumps(roles), "inpainter-launcher/photo.png", digest(source), worker_id or str(uuid4())
     )
@@ -58,6 +55,9 @@ class FakeWorker:
         self.submits = 0
         self.cancels = []
         self.overlap = False
+        self.used_pixels = [255, 0]
+        self.protected_pixels = [0, 255]
+        self.status = "edited: region found for torso"
 
     async def ensure_input(self, job, source):
         self.inputs += 1
@@ -72,10 +72,14 @@ class FakeWorker:
 
     async def cancel(self, job, state):
         self.cancels.append((job.worker_id, state))
+        self.state = "failed"
 
     async def artifacts(self, job, history):
-        return {"mask": png([255, 0]), "protected": png([255, 0] if self.overlap else [0, 255])}, {
-            "status": "edited",
+        return {
+            "mask": png(self.used_pixels),
+            "protected": png(self.used_pixels if self.overlap else self.protected_pixels),
+        }, {
+            "status": self.status,
             "verdict": "PRESENT",
             "automatic_region_margin": "16",
         }
@@ -86,8 +90,13 @@ def test_rewrite_keeps_worker_graph_stable_when_parent_prefix_changes():
     first = candidate(src)
     next_job = candidate(src, first.worker_id, prefix="later-parent-prefix")
     assert first.fingerprint == next_job.fingerprint
-    assert "prefix" not in first.graph
-    assert first.graph["image"]["inputs"]["image"] == f"private-inpainter-region/{first.worker_id}.png"
+    assert not any(
+        node.get("inputs", {}).get("value") in {"original-prefix", "later-parent-prefix"}
+        for node in first.graph.values()
+        if isinstance(node.get("inputs", {}).get("value"), str)
+    )
+    loader = next(node for node in first.graph.values() if node["class_type"] == "LoadImage")
+    assert loader["inputs"]["image"] == f"private-inpainter-region/{first.worker_id}.png"
 
 
 def test_immutable_dispatch_adopts_terminal_without_second_worker_submission(tmp_path: Path):
@@ -136,21 +145,74 @@ def test_original_digest_mismatch_and_overlapping_masks_fail(tmp_path: Path):
     assert worker.submits == 1
 
 
+def test_blank_optional_protection_accepts_opaque_binary_empty_mask(tmp_path: Path):
+    src = png([30, 90])
+    worker = FakeWorker()
+    worker.protected_pixels = [0, 0]
+    job = candidate(src, blank_protection=True)
+    result = asyncio.run(RegionExecutor(worker, DispatchJournal(tmp_path)).run(job, src, lambda: None, 10))
+    assert result.used.tobytes() == b"\xff\x00"
+    assert result.protected.tobytes() == b"\x00\x00"
+    assert result.protected_sha256 == digest(png([0, 0]))
+
+
+def test_attribute_intent_requires_automatic_protection_even_with_blank_explicit_protection(tmp_path: Path):
+    src = png([30, 90])
+    worker = FakeWorker()
+    worker.protected_pixels = [0, 0]
+    job = candidate(src, blank_protection=True, attribute_intent=True)
+    assert job.protection_requested
+    with pytest.raises(RegionWorkerError, match="protected mask emptiness"):
+        asyncio.run(RegionExecutor(worker, DispatchJournal(tmp_path)).run(job, src, lambda: None, 10))
+
+
+@pytest.mark.parametrize("status", ["skipped: region not found for torso", "no region edit requested (expansion only)"])
+def test_native_no_edit_status_preserves_empty_used_mask(tmp_path: Path, status: str):
+    src = png([30, 90])
+    worker = FakeWorker()
+    worker.status = status
+    worker.used_pixels = [0, 0]
+    job = candidate(src)
+    result = asyncio.run(RegionExecutor(worker, DispatchJournal(tmp_path)).run(job, src, lambda: None, 10))
+    assert result.status == status
+    assert result.used.tobytes() == b"\x00\x00"
+    assert result.protected.tobytes() == b"\x00\xff"
+
+
+@pytest.mark.parametrize(
+    ("status", "used", "protected"),
+    [
+        ("edited: region found for torso", [0, 0], [0, 0]),
+        ("edited: region found for torso", [255, 0], [0, 0]),
+        ("edited: region found for torso", [255, 0], [0, 128]),
+        ("skipped: region not found for torso", [255, 0], [0, 255]),
+        ("unrecognized status", [0, 0], [0, 0]),
+        ("edited: painted mask", [255, 0], [0, 255]),
+    ],
+)
+def test_invalid_status_or_mask_semantics_rejected(tmp_path: Path, status, used, protected):
+    src = png([30, 90])
+    worker = FakeWorker()
+    worker.status = status
+    worker.used_pixels = used
+    worker.protected_pixels = protected
+    with pytest.raises(RegionWorkerError, match="REGION_WORKER_OUTPUT"):
+        asyncio.run(RegionExecutor(worker, DispatchJournal(tmp_path)).run(candidate(src), src, lambda: None, 10))
+
+
 def test_arbitrary_path_and_model_rejected():
     src = png([30, 90])
-    job = candidate(src)
-    graph = dict(job.graph)
-    graph["image"] = {"class_type": "LoadImage", "inputs": {"image": "../private.png"}}
+    graph, roles = app_graph()
+    worker_id = str(uuid4())
+    loader = next(node for node in graph.values() if node["class_type"] == "LoadImage")
+    loader["inputs"]["image"] = "../private.png"
     with pytest.raises(RegionWorkerError, match="source does not match"):
-        WorkerGraph.parse(
-            json.dumps(graph), json.dumps(job.roles), "inpainter-launcher/photo.png", digest(src), job.worker_id
-        )
-    graph["image"]["inputs"]["image"] = "inpainter-launcher/photo.png"
-    graph["sam"]["inputs"]["ckpt_name"] = "arbitrary.safetensors"
+        WorkerGraph.parse(json.dumps(graph), json.dumps(roles), "inpainter-launcher/photo.png", digest(src), worker_id)
+    loader["inputs"]["image"] = "inpainter-launcher/photo.png"
+    segmenter = next(node for node in graph.values() if node["class_type"] == "CheckpointLoaderSimple")
+    segmenter["inputs"]["ckpt_name"] = "arbitrary.safetensors"
     with pytest.raises(RegionWorkerError, match="SAM3"):
-        WorkerGraph.parse(
-            json.dumps(graph), json.dumps(job.roles), "inpainter-launcher/photo.png", digest(src), job.worker_id
-        )
+        WorkerGraph.parse(json.dumps(graph), json.dumps(roles), "inpainter-launcher/photo.png", digest(src), worker_id)
 
 
 def test_actual_app_native_graph_witness_selects_only_detector_outputs():
@@ -158,10 +220,16 @@ def test_actual_app_native_graph_witness_selects_only_detector_outputs():
     job = WorkerGraph.parse(
         raw["graph_json"], raw["roles_json"], raw["source_name"], raw["source_sha256"], raw["worker_id"]
     )
-    assert len(job.graph) == 105
+    assert len(job.graph) == 103
     assert len(job.roles) == 5
     assert {node["class_type"] for node in job.graph.values()} >= {"SAM3_Detect", "TextGenerateV2", "StringFormat"}
     assert not {node["class_type"] for node in job.graph.values()} & {"KSampler", "VAEDecode"}
+    assert {
+        node["inputs"].get("ckpt_name") for node in job.graph.values() if node["class_type"] == "CheckpointLoaderSimple"
+    } == {SAM_MODEL}
+    assert {node["inputs"].get("clip_name") for node in job.graph.values() if node["class_type"] == "CLIPLoader"} == {
+        QWEN_MODEL
+    }
 
 
 class Response:
@@ -274,6 +342,7 @@ def test_native_base_exception_cancels_prior_running_worker(tmp_path: Path):
         asyncio.run(RegionExecutor(worker, journal).run(job, src, interrupt, 10, NativeInterrupt))
     assert worker.cancels == [(job.worker_id, "running")]
     assert worker.submits == 0
+    assert journal.cancellation_requested(job)
 
 
 def test_native_interrupt_survives_targeted_cancel_error(tmp_path: Path):
@@ -296,3 +365,109 @@ def test_native_interrupt_survives_targeted_cancel_error(tmp_path: Path):
     with pytest.raises(NativeInterrupt) as caught:
         asyncio.run(RegionExecutor(worker, journal).run(job, src, interrupt, 10, NativeInterrupt))
     assert isinstance(caught.value.__cause__, RegionWorkerError)
+    assert journal.cancellation_requested(job)
+
+
+def test_interrupted_submit_reconciles_delayed_native_publication_without_resubmit(tmp_path: Path):
+    class NativeInterrupt(BaseException):
+        pass
+
+    class DelayedAcceptance(FakeWorker):
+        delayed = False
+        unknown_reads = 0
+
+        async def submit(self, job):
+            self.submits += 1
+            self.delayed = True
+            raise NativeInterrupt("parent interrupted during POST")
+
+        async def observe(self, job):
+            if self.delayed:
+                self.unknown_reads += 1
+                if self.unknown_reads == 2:
+                    self.state = "pending"
+                    self.delayed = False
+            return await super().observe(job)
+
+    async def immediate_pause(_):
+        pass
+
+    src = png([30, 90])
+    job = candidate(src)
+    worker = DelayedAcceptance()
+    journal = DispatchJournal(tmp_path)
+    executor = RegionExecutor(worker, journal, pause=immediate_pause)
+    with pytest.raises(NativeInterrupt, match="parent interrupted during POST"):
+        asyncio.run(executor.run(job, src, lambda: None, 10, NativeInterrupt))
+    assert worker.unknown_reads == 2
+    assert worker.cancels == [(job.worker_id, "pending")]
+    assert worker.submits == 1
+    assert journal.cancellation_requested(job)
+
+
+def test_unconfirmed_cancellation_persists_for_later_reconciliation(tmp_path: Path):
+    class NativeInterrupt(BaseException):
+        pass
+
+    def interrupt():
+        raise NativeInterrupt("cancel")
+
+    async def immediate_pause(_):
+        pass
+
+    # Move beyond the bounded cancellation window without sleeping in this unit test.
+    def advancing_clock():
+        nonlocal tick
+        tick += 31
+        return tick
+
+    src = png([30, 90])
+    job = candidate(src)
+    worker = FakeWorker()
+    journal = DispatchJournal(tmp_path)
+    assert journal.reserve(job)
+    tick = 0
+    with pytest.raises(NativeInterrupt) as caught:
+        asyncio.run(
+            RegionExecutor(worker, journal, pause=immediate_pause, monotonic=advancing_clock).run(
+                job, src, interrupt, 10, NativeInterrupt
+            )
+        )
+    assert isinstance(caught.value.__cause__, RegionWorkerError)
+    assert "REGION_WORKER_CANCEL" in str(caught.value.__cause__)
+    assert not worker.cancels
+    assert journal.cancellation_requested(job)
+
+    # A late worker must be cancelled by the next invocation, not blindly adopted or submitted a second time.
+    worker.state = "running"
+    with pytest.raises(RegionWorkerError, match="REGION_WORKER_CANCEL"):
+        asyncio.run(
+            RegionExecutor(worker, DispatchJournal(tmp_path), pause=immediate_pause).run(job, src, lambda: None, 10)
+        )
+    assert worker.cancels == [(job.worker_id, "running")]
+    assert worker.inputs == worker.submits == 0
+
+
+def test_cancelled_parent_may_reuse_exact_success_already_in_native_history(tmp_path: Path):
+    src = png([30, 90])
+    job = candidate(src)
+    worker = FakeWorker()
+    worker.state = "success"
+    journal = DispatchJournal(tmp_path)
+    assert journal.reserve(job)
+    journal.request_cancellation(job)
+    result = asyncio.run(RegionExecutor(worker, DispatchJournal(tmp_path)).run(job, src, lambda: None, 10))
+    assert result.used.tobytes() == b"\xff\x00"
+    assert worker.inputs == worker.submits == 0
+    assert not worker.cancels
+
+
+def test_durable_cancellation_receipt_rejects_conflicting_provenance(tmp_path: Path):
+    job = candidate(png([30, 90]))
+    foreign = candidate(png([30, 91]), worker_id=job.worker_id)
+    journal = DispatchJournal(tmp_path)
+    assert journal.reserve(job)
+    journal.request_cancellation(job)
+    assert journal.cancellation_requested(job)
+    with pytest.raises(RegionWorkerError, match="ID_CONFLICT"):
+        journal.cancellation_requested(foreign)
