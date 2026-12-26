@@ -426,6 +426,7 @@ def test_native_node_contract_reports_actual_registered_schemas(
         "QwenImage21Cache",
         "TextGenerateV2",
         "SaveImageAdvanced",
+        "FarDustPrivateAutomaticRegion",
     } <= set(result)
     assert paths == [f"/object_info/{node_id}" for node_id in result]
 

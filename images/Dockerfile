@@ -93,7 +93,6 @@ WORKDIR ${ROOT}
 
 COPY config/extra_model_paths.yaml ${ROOT}/extra_model_paths.yaml
 COPY tools/output-gallery/comfy_extension/__init__.py ${ROOT}/custom_nodes/comfy_output_gallery/__init__.py
-COPY tools/private-region-worker/src/comfy_private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/
 COPY --from=output-gallery-assets / ${ROOT}/custom_nodes/comfy_output_gallery/web/
 
 ENV COMFY_OUTPUT_GALLERY_ENABLED=false \
@@ -107,6 +106,7 @@ ENTRYPOINT ["python", "-u", "main.py", "--listen", "--port", "7860", "--enable-m
 FROM scratch AS app-mode-packet
 FROM stock AS app-mode-enabled
 
+COPY tools/private-region-worker/src/comfy_private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/
 ENV COMFYUI_APP_MODE_ENABLED=false
 ARG FRONTEND_MANIFEST_SHA256
 LABEL io.fardust.comfyui.frontend-base="bbd4f88a9dd8e0f91d7b027d3f44b578b170e560" \
@@ -124,5 +124,6 @@ RUN --network=none --mount=type=bind,source=images/app-mode/verify_packet.py,tar
 
 ENTRYPOINT ["python", "-u", "/opt/comfy-app-mode/launch.py"]
 
-# Preserve the default target for direct stock builds.
+# Direct builds include the same dark private worker extension.
 FROM stock AS standard
+COPY tools/private-region-worker/src/comfy_private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/

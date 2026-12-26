@@ -76,6 +76,7 @@ REQUIRED_NATIVE_NODE_INPUTS: Final = {
     "SaveImageAdvanced": ("images", "filename_prefix", "format"),
     "ModelPatchLoader": ("name",),
     FUN_CONTROL_NODE_ID: ("model", "model_patch", "vae", "strength"),
+    "FarDustPrivateAutomaticRegion": ("graph_json", "roles_json", "source_name", "source_sha256", "worker_id"),
 }
 
 SMOKE_NODE_SOURCE: Final = """\
