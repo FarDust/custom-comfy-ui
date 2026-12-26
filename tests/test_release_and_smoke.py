@@ -426,9 +426,20 @@ def test_native_node_contract_reports_actual_registered_schemas(
         "QwenImage21Cache",
         "TextGenerateV2",
         "SaveImageAdvanced",
-        "FarDustPrivateAutomaticRegion",
     } <= set(result)
     assert paths == [f"/object_info/{node_id}" for node_id in result]
+
+
+def test_packaged_private_region_worker_requires_the_live_native_schema() -> None:
+    node = 'FarDustPrivateAutomaticRegion'
+    inputs = smoke.PRIVATE_REGION_WORKER_INPUTS[node]
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f'/object_info/{node}'
+        return httpx.Response(200, json={node: {'name': node, 'input': {'required': {key: ['STRING'] for key in inputs}}}})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        assert smoke.verify_registered_node_schemas(client, 'http://example.test', smoke.PRIVATE_REGION_WORKER_INPUTS) == [node]
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,6 @@ Direct app calls to a second worker would expose worker addresses, complicate ow
 
 ## Verification
 
-The canonical app-mode build and the direct standard build package the worker extension after the signed stock stage. This preserves the qualified stock carrier identity and lets the hosted image smoke verify the registered worker schema in the actual overlay.
+Both canonical app-mode image variants package the worker extension from the existing named packet context after the signed stock stage. The packet is assembled from the exact checked-out Git subtree and its complete file digest manifest is checked inside the network-disabled overlay build. The direct standard target retains the signed stock recipe. This preserves the stock carrier and its Docker ignore contract, and the hosted overlay smoke verifies the registered worker schema.
 
 Run the isolated package's CPU tests and formatter. Verify actual linked app detector graph against the native graph validator and verify synthetic end-to-end masks on the private worker before enabling the owner feature. Confirm actual CPU memory, model inventory, scoped worker network and terminal history; compare native CPU and canonical parent IDs, source SHA, both masks and final app rendering. Actual performance and visual quality require an authorized app-native run, not a unit fixture. The worker deployment owner must retain original approved model assets and source evidence and use the canonical cluster rollout.

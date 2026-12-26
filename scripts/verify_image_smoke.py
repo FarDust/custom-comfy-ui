@@ -76,6 +76,8 @@ REQUIRED_NATIVE_NODE_INPUTS: Final = {
     "SaveImageAdvanced": ("images", "filename_prefix", "format"),
     "ModelPatchLoader": ("name",),
     FUN_CONTROL_NODE_ID: ("model", "model_patch", "vae", "strength"),
+}
+PRIVATE_REGION_WORKER_INPUTS: Final = {
     "FarDustPrivateAutomaticRegion": ("graph_json", "roles_json", "source_name", "source_sha256", "worker_id"),
 }
 
@@ -464,6 +466,7 @@ def verify_cpu_http_startup(image: str, cfg: SmokeSettings) -> dict[str, object]
                                 verify_gallery_default_dark(client, base_url)
                                 if cfg.verify_app_mode_dark:
                                     verify_app_mode_default_dark(client, base_url)
+                                    native_nodes.extend(verify_registered_node_schemas(client, base_url, PRIVATE_REGION_WORKER_INPUTS))
                                 wan_nodes = verify_registered_node_schemas(
                                     client, base_url, dict.fromkeys(WAN_REQUIRED_NODE_IDS, ())
                                 )

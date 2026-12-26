@@ -30,11 +30,14 @@ def test_private_worker_is_packaged_after_signed_stock_stage(dockerfile: Path) -
     stock, overlay = dockerfile.read_text(encoding="utf-8").split(
         "# The named local build context replaces this empty stage in canonical CI.", 1
     )
-    copy = "COPY tools/private-region-worker/src/comfy_private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/"
+    copy = "COPY --from=app-mode-packet /nodes/private_region_worker/ ${ROOT}/custom_nodes/fardust_private_region_worker/"
     app_mode, standard = overlay.split("FROM stock AS standard", 1)
     assert copy not in stock
     assert app_mode.count(copy) == 1
-    assert standard.count(copy) == 1
+    assert copy not in standard
+    assert 'sha256sum --strict -c SHA256SUMS' in app_mode
+    prepare = (REPO_ROOT / '.github/actions/app-mode-prepare/action.yml').read_text(encoding='utf-8')
+    assert 'git archive --format=tar HEAD:tools/private-region-worker/src/comfy_private_region_worker' in prepare
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
