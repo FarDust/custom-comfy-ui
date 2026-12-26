@@ -22,11 +22,8 @@ class ExecutionError(InpaintError):
 
 
 class AdmissionSourceError(InpaintError):
-    """The host reading needed to admit a job is missing or unreadable.
-
-    Admission never defaults to "admit" when the measurement fails.
-    """
+    """The requested host diagnostic reading is missing or unreadable."""
 
 
 class AdmissionRefusedError(InpaintError):
-    """The host is below an admission threshold; the job was not submitted."""
+    """Compatibility name for a host diagnostic below a configured threshold."""

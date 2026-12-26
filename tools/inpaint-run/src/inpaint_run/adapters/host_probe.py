@@ -27,7 +27,7 @@ def _query_free_virtual_kib() -> int:
     if sys.platform != "win32":
         raise AdmissionSourceError(
             f"cannot read Win32_OperatingSystem on {sys.platform}; run on the ComfyUI host "
-            "(gabriel-pc), where the commit charge lives"
+            "where the commit charge lives"
         )
     try:
         import pythoncom
@@ -57,7 +57,7 @@ def _query_free_virtual_kib() -> int:
 
 
 class WindowsHostProbe:
-    """Reads the two admission signals on the machine that runs ComfyUI."""
+    """Reads the two diagnostic signals on the machine that runs ComfyUI."""
 
     def read(self, volume: str) -> HostReading:
         free_kib = _query_free_virtual_kib()

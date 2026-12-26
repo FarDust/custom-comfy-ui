@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Inpaint run 0.3.0
+
+- Fix: ComfyUI owns queue admission for all `inpaint-run` submissions. The CLI uploads and submits independently of Windows memory or free-space readings and diagnostic configuration. Actual server failures and workflow validation retain their existing errors.
+- The existing `admit` command remains a read-only diagnostic with its 0/1/2/3 exit contract. Exit 3 means the diagnostic measured a value below threshold; there is no submission decision. Its text reports the observed threshold status.
+- Breaking Python API (0.x): `run()` no longer accepts host probe or policy arguments; use `AdmissionSettings` and the separate diagnostic instead.
+
 ### Saved outputs
 
 - Require an approved dedicated POSIX mount and an initialized catalog before enabling Saved outputs. Add explicit initialization, legacy migration with version-preserving rollback snapshots, checked SQLite backup and digest-bound restore without replacing an existing catalog.

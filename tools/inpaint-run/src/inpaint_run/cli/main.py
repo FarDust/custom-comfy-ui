@@ -16,7 +16,7 @@ from inpaint_run.domain.errors import AdmissionRefusedError, InpaintError
 
 app = typer.Typer(help="Run the inpaint-crop-stitch ComfyUI workflow.", no_args_is_help=True)
 err = Console(stderr=True)
-EXIT_REFUSED = 3  # admission refused: nothing submitted, safe to retry later
+EXIT_BELOW_THRESHOLD = 3  # explicit host diagnostic is below a configured threshold
 
 
 def _settings() -> Settings:
@@ -28,7 +28,7 @@ def _settings() -> Settings:
 
 
 def _admission_settings() -> AdmissionSettings:
-    """Admission thresholds only: the read-only `admit` command needs no ComfyUI URL."""
+    """Host diagnostic thresholds only: `admit` needs no ComfyUI URL."""
     try:
         return AdmissionSettings()
     except ValidationError as exc:
@@ -62,12 +62,7 @@ def run_cmd(
                 RunRequest(image=image, mask=mask, prompt=prompt, output=output, seed=seed),
                 timeout_s=settings.timeout_s,
                 poll_s=settings.poll_interval_s,
-                probe=WindowsHostProbe(),
-                policy=settings.admission_policy(),
             )
-    except AdmissionRefusedError as exc:
-        err.print(f"[yellow]refused[/yellow]: {exc}")
-        raise typer.Exit(EXIT_REFUSED) from exc
     except InpaintError as exc:
         err.print(f"[red]failed[/red]: {exc}")
         raise typer.Exit(1) from exc
@@ -90,18 +85,18 @@ def check_cmd() -> None:
 
 @app.command("admit")
 def admit_cmd() -> None:
-    """Read-only: print the live host reading and exit 3 when admission would be refused."""
+    """Read-only: compare live host metrics with diagnostic thresholds (exit 3 below a threshold)."""
     try:
         policy = _admission_settings().admission_policy()
         reading = admission.admit(WindowsHostProbe(), policy)
     except AdmissionRefusedError as exc:
-        err.print(f"[yellow]refused[/yellow]: {exc}")
-        raise typer.Exit(EXIT_REFUSED) from exc
+        err.print(f"[yellow]warning[/yellow]: {exc}")
+        raise typer.Exit(EXIT_BELOW_THRESHOLD) from exc
     except InpaintError as exc:
         err.print(f"[red]failed[/red]: {exc}")
         raise typer.Exit(1) from exc
     typer.echo(
-        f"admitted at {reading.stamp}: FreeVirtualMemory "
+        f"within diagnostic thresholds at {reading.stamp}: FreeVirtualMemory "
         f"{reading.free_virtual_bytes / admission.GIB:.2f} GiB, "
         f"{reading.volume} free {reading.volume_free_bytes / admission.GIB:.2f} GiB"
     )

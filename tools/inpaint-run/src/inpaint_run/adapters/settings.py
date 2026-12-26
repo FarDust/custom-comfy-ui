@@ -16,13 +16,13 @@ MIN_VOLUME_GIB, MAX_VOLUME_GIB = 4.0, 256.0
 
 
 class AdmissionSettings(BaseSettings):
-    """Host admission thresholds (INPAINT_ADMISSION_*); needs no ComfyUI URL."""
+    """Host diagnostic thresholds (INPAINT_ADMISSION_*); needs no ComfyUI URL."""
 
     model_config = SettingsConfigDict(env_prefix="INPAINT_", env_file=".env", extra="ignore")
 
-    # Admission thresholds, reviewed 2027-01-19 (docs/adr/comfyui_commit_admission_adr.md).
+    # Historical threshold defaults retained for the explicit host diagnostic.
     admission_volume: str = Field(default="I:", pattern=r"^[A-Za-z]:$")
-    # Bounds keep the gate effective and the value finite; as decided in the ADR above.
+    # Keep diagnostic thresholds finite and within reproducible ranges.
     admission_min_free_virtual_gib: float = Field(
         default=12.0, ge=MIN_VIRTUAL_GIB, le=MAX_VIRTUAL_GIB, allow_inf_nan=False
     )
@@ -38,8 +38,10 @@ class AdmissionSettings(BaseSettings):
         )
 
 
-class Settings(AdmissionSettings):
+class Settings(BaseSettings):
     """Environment-driven configuration (INPAINT_*). The URL is required: no default host."""
+
+    model_config = SettingsConfigDict(env_prefix="INPAINT_", env_file=".env", extra="ignore")
 
     comfyui_url: HttpUrl
     workflow_path: Path = DEFAULT_WORKFLOW
