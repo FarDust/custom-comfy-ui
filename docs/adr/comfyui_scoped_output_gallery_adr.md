@@ -58,6 +58,19 @@ Both existing Dockerfiles use identical gallery stages. The official Node.js 24.
 
 The existing contract jobs run the gallery tests. The existing image jobs keep the default-dark CPU smoke and start a second, model-free process with only the gallery custom node enabled on an isolated network. That smoke verifies stock discovery, byte equality for both frontend files and the anonymous 401. CI adds no new jobs. For budget planning, allow up to two additional Linux runner minutes per image variant and one per existing test job. GitHub's standard Linux x64 reference rate is USD 0.006 per minute, with standard hosted runner usage free for this public repository. The image maintainers verify the incremental time on the first hosted runs.
 
+### Pillow 13
+
+Accept Pillow `>=12,<14` and lock 13.0.0. The [13.0.0 release notes](https://pillow.readthedocs.io/en/stable/releasenotes/13.0.0.html) remove no API that the gallery uses, so the import code stays unchanged. The `reducing_gap` step of `thumbnail()` now also applies to images with an alpha channel. New thumbnails of those images differ slightly from thumbnails stored with Pillow 12. Stored thumbnails stay valid and need no migration. [Thumbnail tests](../../tools/output-gallery/tests/test_thumbnails.py) cover this path, transparency and EXIF orientation.
+
+The [stock carrier check](../../.github/actions/app-mode-carrier/action.yml) requires `tools/output-gallery` to match the signed stock release. This change differs from v1.8.0, so the check fails for both image variants until a new stock carrier with Pillow 13 is qualified, signed and pinned, as the [packaging ADR](comfyui_optional_reference_packaging_adr.md) requires. The check runs in the pull-request image jobs and in the [reusable build](../../.github/workflows/reusable-build.yml), so branch publishing and signed-tag releases stop too. Pin the new carrier before or together with this change. Images built from the v1.8.0 carrier keep Pillow 12.
+
+The gallery lock also constrains the single dependency install of both Dockerfiles. A new stock image therefore moves the whole ComfyUI runtime to Pillow 13: ComfyUI core and its image nodes, torchvision, diffusers, scikit-image, imageio and mounted custom nodes. The gallery tests do not cover those users. The carrier qualification must check at least these changes from the release notes:
+
+- Saving a 32-bit `I` mode image as PNG raises `OSError`. Pillow 12 clipped the values to 16 bits. Convert to `I;16` first.
+- `resize()` applies `reducing_gap` to RGBA and LA images.
+- `ImageOps.pad()` and `ImageOps.expand()` keep the source `transparency` value.
+- Filters and conversions of 16-bit images keep the full value range.
+
 ## Verification
 
 The API tests pass on Python 3.12 and 3.13 with actual aiohttp requests and RSA-signed tokens. They cover independent CLI import and database reopen, pagination, empty access for unowned files, rejected foreign assets and cursors, a spoofed profile selector, wrong token audience and signer, a missing role, content digest mismatch and import transaction rollback. A real Brave browser loads the compiled sidebar bundle through the standalone host fixture with synthetic authenticated accounts. The staging smoke verified 16 of 17 Alice images on the first page, the additional image after pagination, exactly one Bob image, and the anonymous sign-in link. All fixtures used 1024×1536 originals. Alice's thumbnail traffic totaled 285,136 bytes with zero original transfers before opening an image, then exactly one 1,287,329-byte original. Reopening the sidebar restored its first page. The three temporary browser contexts were disposed. The production identity and route integration and Android protocol require separate validation.
