@@ -36,14 +36,29 @@ def test_prepare_capacity_is_measured_after_both_exact_images() -> None:
     assert re.search(r"mcr\.microsoft\.com/playwright@sha256:[a-f0-9]{64}", commands)
     assert 'probe_command 150 docker pull --platform linux/amd64 "$toolchain"' in commands
     assert 'timeout 240 docker pull --platform linux/amd64 "$toolchain"' in toolchain
-    assert toolchain.index(
-        'docker pull --platform linux/amd64 "$stock"'
-    ) < toolchain.index("df -B1")
+    # The billed carrier pull is the last step of the action, after every cheaper check
+    # and the frontend build, and capacity is still measured after both exact images.
+    assert 'docker pull --platform linux/amd64 "$stock"' not in toolchain and "df -B1" not in toolchain
+    names = [step["name"] for step in action_steps("app-mode-prepare")]
+    carrier_step = "Load the verified stock carrier and measure capacity"
+    assert names[-1] == carrier_step
+    assert names.index("Assemble and fingerprint the verified packet") < names.index(carrier_step)
+    carrier = run_step("app-mode-prepare", carrier_step)
+    assert carrier.index('docker pull --platform linux/amd64 "$stock"') < carrier.index("df -B1")
+    floor = "45 * 1024 * 1024 * 1024"
+    assert f"root_free >= {floor} && work_free >= {floor}" in carrier
+    # The reference is checked before the billed pull, and the digest of both images after it.
+    pull = carrier.index('docker pull --platform linux/amd64 "$stock"')
+    reference = r'[[ "$stock" =~ ^us-central1-docker\.pkg\.dev/landing-fardust/public-docker/comfyui(-cuda12\.8-cudnn9-runtime)?@sha256:[0-9a-f]{64}$ ]]'
+    assert carrier.index(reference) < pull
+    assert reference in toolchain
+    assert pull < carrier.index('for ref in "$stock" "$toolchain"; do') < carrier.index(
+        "(.[0].RepoDigests | index($ref) != null)"
+    ) < carrier.index("df -B1")
     assert commands.index("probe_start detached") < commands.index("probe_start attached")
     assert "$GITHUB_ENV" not in commands
     assert "deadline=$(( SECONDS + 210 ))" in commands
     assert "pnpm fetch" not in commands and "pnpm install" not in commands
-    assert "root_free >=" in toolchain and "work_free >=" in toolchain
 
 
 def test_frontend_only_executes_in_scoped_guest_with_isolated_outputs() -> None:

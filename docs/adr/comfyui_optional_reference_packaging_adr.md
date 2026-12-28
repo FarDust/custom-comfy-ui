@@ -466,6 +466,31 @@ run, which has no prior build information. The packet provenance records both
 old-space settings. The hosted run on both variants remains the qualification
 evidence, including the bundle phase under the same limit.
 
+### Registry egress ordering
+
+Context: ten consecutive pull-request runs failed on 14 and 15 December 2026
+before anything used the stock carrier (more than 10 GiB per matrix job, billed
+as registry egress). Nine of them had already pulled it in both matrix jobs:
+seven failed in the frontend typecheck, one in the metadata handoff and one in
+the frontend build. The tenth stopped on a probe timeout before any carrier pull.
+About 98 GiB of egress on 14 December matched four such runs of two jobs each.
+
+Decision: `app-mode-prepare` pulls the carrier in its last step, after the
+toolchain, the frontend build and the packet assembly, and measures capacity
+there with both exact images loaded. A failure in any earlier check costs no
+carrier egress.
+
+Alternatives: caching the carrier in the Actions cache (rejected: exceeds the
+per-repository cache limit); mirroring the carrier to a registry on the runner's
+own network (a separate owner decision, no spend change here); running the
+frontend build in a job that precedes the matrix (larger restructuring of the
+reviewed action).
+
+Consequences: a passing run still pulls the carrier once per matrix job; only
+failing runs get cheaper. A capacity shortage is detected after the frontend
+build instead of before it. Verification: `tests/test_app_mode_qualification_boundary.py`
+asserts the carrier step is last, follows assembly and measures capacity after the pull.
+
 ### Activation and rollback
 
 Set `COMFYUI_APP_MODE_ENABLED=true` on the packaged image when qualifying an

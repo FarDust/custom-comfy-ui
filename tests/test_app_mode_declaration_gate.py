@@ -31,7 +31,7 @@ ORDER = (
 
 def test_release_action_uses_the_declaration_patch_for_each_variant() -> None:
     action = yaml.safe_load((ACTION_ROOT / "action.yml").read_text(encoding="utf-8"))
-    verify, prepare, offline, assembly = action["runs"]["steps"]
+    verify, prepare, offline, assembly, _carrier = action["runs"]["steps"]
     patch = ROOT / "tools/optional-reference-node/candidate/frontend-v1.61.13-declarations.patch"
     digest = hashlib.sha256(patch.read_bytes()).hexdigest()
     assert verify["env"]["FRONTEND_DECLARATION_PATCH_SHA"] == digest
