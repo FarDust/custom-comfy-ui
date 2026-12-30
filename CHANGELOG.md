@@ -16,6 +16,10 @@
 
 - Require an approved dedicated POSIX mount and an initialized catalog before enabling Saved outputs. Add explicit initialization, legacy migration with version-preserving rollback snapshots, checked SQLite backup and digest-bound restore without replacing an existing catalog.
 
+### Dependencies
+
+- Update the release tooling lockfile (handlebars 4.7.10, js-yaml 4.3.3, lodash and lodash-es 4.18.1) and drop the `@semantic-release/git` entries that `package.json` no longer declares.
+
 ### Container fixes
 
 - Pull the stock carrier in the last step of the App Mode preparation action, after the frontend build, so a run that fails earlier no longer transfers the carrier (about 12 GiB of registry egress per matrix job).
